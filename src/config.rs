@@ -950,12 +950,12 @@ impl Config {
         // So does unlocking maintainer levels: never for every repo at once.
         if merged.get("maintainer").and_then(|m| m.get("allow_above_draft")).is_some() {
             bail!(
-                "maintainer.allow_above_draft goes in a repo's own file (repos/<forge>/<owner>/<name>.toml next to config.toml), not [defaults]"
+                "maintainer.allow_above_draft goes in a repo's own file (repos/<forge>/<host>/<owner>/<name>.toml next to config.toml), not [defaults]"
             );
         }
         // Every repo claiming the same issues would make no sense either.
         if merged.contains_key("jira") {
-            bail!("[[jira]] goes in a repo's own file (repos/<forge>/<owner>/<name>.toml next to config.toml), not [defaults]");
+            bail!("[[jira]] goes in a repo's own file (repos/<forge>/<host>/<owner>/<name>.toml next to config.toml), not [defaults]");
         }
         if let Some(o) = over {
             merge(&mut merged, o);

@@ -83,8 +83,8 @@ pub struct RetryOpts {
 }
 
 /// `kv` key carrying a retry's options to the job `dispatch` makes from its events.
-pub fn retry_key(repo: &crate::forge::RepoId, n: u64) -> String {
-    format!("retry:{}#{n}", repo.key())
+pub fn retry_key(repo: &crate::forge::RepoId, target: crate::forge::Target, n: u64) -> String {
+    format!("retry:{}#{}:{n}", repo.key(), crate::state::enum_str(&target))
 }
 
 /// Re-run a job's events as a new job, with the config, prompts and model as they are now. A job
@@ -106,13 +106,14 @@ pub fn retry(db: &Db, id: i64, o: RetryOpts) -> Result<usize> {
     // Also when an earlier retry already put the events back and they're still waiting (e.g.
     // `retry` while paused, then `run`).
     let waiting = || {
-        db.events_with(crate::state::Disposition::Pending).is_ok_and(|p| p.iter().any(|(e, _)| e.repo == j.repo && e.number == j.number))
+        db.events_with(crate::state::Disposition::Pending)
+            .is_ok_and(|p| p.iter().any(|(e, _)| e.repo == j.repo && e.target == j.target && e.number == j.number))
     };
     if n > 0 || waiting() {
         // `fresh=<sha>`: rebuild only over the branch head this job left, never over someone's push.
         let fresh = (!o.keep).then(|| format!("fresh={}", j.head_after));
         let flags = [fresh, o.now.then(|| "now".to_string())].into_iter().flatten().collect::<Vec<_>>().join(",");
-        db.set(&retry_key(&j.repo, j.number), &flags)?;
+        db.set(&retry_key(&j.repo, j.target, j.number), &flags)?;
     }
     Ok(n)
 }
@@ -414,7 +415,7 @@ pub fn restore(db: &Db, id: i64) -> Result<JobStatus> {
     }
     let to = j.meta.dismissed_from.take().unwrap_or(JobStatus::Done);
     // Waiting for approval holds the PR; another job may have started on it meanwhile.
-    if matches!(to, JobStatus::AwaitingApproval | JobStatus::AwaitingRunApproval) && db.pr_busy(&j.repo, j.number)? {
+    if matches!(to, JobStatus::AwaitingApproval | JobStatus::AwaitingRunApproval) && db.pr_busy(&j.repo, j.target, j.number)? {
         bail!("{} has a newer job; restore that one's history instead", j.place());
     }
     j.status = to;
@@ -630,7 +631,7 @@ mod tests {
         db.set_status(id, JobStatus::AwaitingApproval).unwrap();
         dismiss(&db, id).unwrap();
         assert_eq!(db.job(id).unwrap().unwrap().status, JobStatus::Dismissed);
-        assert!(!db.pr_busy(&repo, 1).unwrap(), "a dismissed job frees the PR");
+        assert!(!db.pr_busy(&repo, Target::Pr, 1).unwrap(), "a dismissed job frees the PR");
         assert!(purge(&mut db, id).is_ok_and(|()| db.job(id).unwrap().is_none()));
         let id = db.create_job(&repo, Target::Pr, 1, "my_prs", "draft", &[]).unwrap();
         db.set_status(id, JobStatus::AwaitingApproval).unwrap();

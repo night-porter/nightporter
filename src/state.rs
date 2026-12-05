@@ -404,6 +404,7 @@ impl Db {
                worktree TEXT NOT NULL DEFAULT '', meta TEXT NOT NULL DEFAULT '{}');
              CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
              CREATE INDEX IF NOT EXISTS jobs_pr ON jobs(repo, number);
+             CREATE INDEX IF NOT EXISTS jobs_item ON jobs(repo, target, number);
              CREATE TABLE IF NOT EXISTS job_log(job_id INTEGER NOT NULL, ts INTEGER NOT NULL, line TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS job_log_job ON job_log(job_id);
              CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
@@ -508,10 +509,10 @@ impl Db {
     pub fn requeue_events(&self, job_id: i64) -> Result<usize> {
         let evs = self.job_events(job_id)?;
         if let Some(e) = evs.iter().find(|e| e.trigger == crate::forge::Trigger::CiFailure) {
-            let n = self.ci_attempts(&e.repo, e.number)?;
-            self.set_ci_attempts(&e.repo, e.number, n.saturating_sub(1))?;
+            let n = self.ci_attempts(&e.repo, e.target, e.number)?;
+            self.set_ci_attempts(&e.repo, e.target, e.number, n.saturating_sub(1))?;
             // The attempt didn't happen: don't let its own failure stop it as "the same again".
-            self.set_ci_failure(&e.repo, e.number, "")?;
+            self.set_ci_failure(&e.repo, e.target, e.number, "")?;
         }
         Ok(self.0.execute("UPDATE events SET disposition='pending', job_id=NULL, seen_at=?2 WHERE job_id=?1", params![job_id, now()])?)
     }
@@ -551,11 +552,11 @@ impl Db {
         let tx = self.0.transaction()?;
         let attempt: u32 = tx.query_row(
             &format!(
-                "SELECT COUNT(*) FROM jobs WHERE repo=?1 AND number=?2 AND status IN ('{}','{}') AND created_at > ?3",
+                "SELECT COUNT(*) FROM jobs WHERE repo=?1 AND target=?2 AND number=?3 AND status IN ('{}','{}') AND created_at > ?4",
                 JobStatus::Failed.as_str(),
                 JobStatus::Done.as_str()
             ),
-            params![repo.key(), number.cast_signed(), now() - 86400],
+            params![repo.key(), enum_str(&target), number.cast_signed(), now() - 86400],
             |r| r.get(0),
         )?;
         tx.execute(
@@ -712,14 +713,14 @@ impl Db {
         Ok(())
     }
 
-    /// Any job on this PR that isn't finished (one job per PR at a time).
-    pub fn pr_busy(&self, repo: &RepoId, number: u64) -> Result<bool> {
+    /// Any job on this PR or issue that isn't finished (one job per item at a time).
+    pub fn pr_busy(&self, repo: &RepoId, target: Target, number: u64) -> Result<bool> {
         Ok(self.0.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM jobs WHERE repo=?1 AND number=?2 AND status IN ({}))",
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE repo=?1 AND target=?2 AND number=?3 AND status IN ({}))",
                 JobStatus::sql(JobStatus::holds_pr)
             ),
-            params![repo.key(), number.cast_signed()],
+            params![repo.key(), enum_str(&target), number.cast_signed()],
             |r| r.get(0),
         )?)
     }
@@ -737,30 +738,54 @@ impl Db {
         Ok(self.0.query_row("SELECT COUNT(*) FROM jobs WHERE created_at >= ?1", [since], |r| r.get(0))?)
     }
 
-    /// Consecutive CI-fix attempts on a PR. Reset when CI goes green (see the sweep).
-    pub fn ci_attempts(&self, repo: &RepoId, number: u64) -> Result<u32> {
-        Ok(self.get(&format!("ci:{}#{number}", repo.key()))?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    /// Consecutive CI-fix attempts on a PR/item. Reset when CI goes green (see the sweep).
+    pub fn ci_attempts(&self, repo: &RepoId, target: Target, number: u64) -> Result<u32> {
+        let key = format!("ci:{}#{}:{number}", repo.key(), enum_str(&target));
+        let val = match self.get(&key)? {
+            Some(v) => Some(v),
+            None if target == Target::Pr => self.get(&format!("ci:{}#{number}", repo.key()))?,
+            None => None,
+        };
+        Ok(val.and_then(|v| v.parse().ok()).unwrap_or(0))
     }
-    pub fn set_ci_attempts(&self, repo: &RepoId, number: u64, n: u32) -> Result<()> {
+    pub fn set_ci_attempts(&self, repo: &RepoId, target: Target, number: u64, n: u32) -> Result<()> {
         if n == 0 {
-            self.set_ci_failure(repo, number, "")?;
+            self.set_ci_failure(repo, target, number, "")?;
+            if target == Target::Pr {
+                self.del(&format!("ci:{}#{number}", repo.key()))?;
+            }
         }
-        self.set(&format!("ci:{}#{number}", repo.key()), &n.to_string())
+        self.set(&format!("ci:{}#{}:{number}", repo.key(), enum_str(&target)), &n.to_string())
     }
     /// The last CI failure a fix was tried on (see `daemon::ci_failure_key`); cleared on green.
-    pub fn ci_failure(&self, repo: &RepoId, number: u64) -> Result<String> {
-        Ok(self.get(&format!("cifail:{}#{number}", repo.key()))?.unwrap_or_default())
+    pub fn ci_failure(&self, repo: &RepoId, target: Target, number: u64) -> Result<String> {
+        let key = format!("cifail:{}#{}:{number}", repo.key(), enum_str(&target));
+        let val = match self.get(&key)? {
+            Some(v) => Some(v),
+            None if target == Target::Pr => self.get(&format!("cifail:{}#{number}", repo.key()))?,
+            None => None,
+        };
+        Ok(val.unwrap_or_default())
     }
-    pub fn set_ci_failure(&self, repo: &RepoId, number: u64, key: &str) -> Result<()> {
-        self.set(&format!("cifail:{}#{number}", repo.key()), key)
+    pub fn set_ci_failure(&self, repo: &RepoId, target: Target, number: u64, key: &str) -> Result<()> {
+        if key.is_empty() && target == Target::Pr {
+            self.del(&format!("cifail:{}#{number}", repo.key()))?;
+        }
+        self.set(&format!("cifail:{}#{}:{number}", repo.key(), enum_str(&target)), key)
     }
 
-    /// Jobs started by a review bot's comments on a PR. Never reset: a cap per PR.
-    pub fn bot_rounds(&self, repo: &RepoId, number: u64) -> Result<u32> {
-        Ok(self.get(&format!("bot:{}#{number}", repo.key()))?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    /// Jobs started by a review bot's comments on a PR/item. Never reset: a cap per item.
+    pub fn bot_rounds(&self, repo: &RepoId, target: Target, number: u64) -> Result<u32> {
+        let key = format!("bot:{}#{}:{number}", repo.key(), enum_str(&target));
+        let val = match self.get(&key)? {
+            Some(v) => Some(v),
+            None if target == Target::Pr => self.get(&format!("bot:{}#{number}", repo.key()))?,
+            None => None,
+        };
+        Ok(val.and_then(|v| v.parse().ok()).unwrap_or(0))
     }
-    pub fn set_bot_rounds(&self, repo: &RepoId, number: u64, n: u32) -> Result<()> {
-        self.set(&format!("bot:{}#{number}", repo.key()), &n.to_string())
+    pub fn set_bot_rounds(&self, repo: &RepoId, target: Target, number: u64, n: u32) -> Result<()> {
+        self.set(&format!("bot:{}#{}:{number}", repo.key(), enum_str(&target)), &n.to_string())
     }
 
     pub fn log(&self, job: i64, line: &str) -> Result<()> {
@@ -936,7 +961,8 @@ pub(crate) mod tests {
         db.add_event(&ev("b", 1), Disposition::Inbox, "").unwrap();
         assert_eq!(db.events_with(Disposition::Pending).unwrap().len(), 1);
         let id = db.create_job(&e.repo, Target::Pr, 1, "my_prs", "draft", &["a".into()]).unwrap();
-        assert!(db.pr_busy(&e.repo, 1).unwrap());
+        assert!(db.pr_busy(&e.repo, Target::Pr, 1).unwrap());
+        assert!(!db.pr_busy(&e.repo, Target::Issue, 1).unwrap(), "issue #1 must not collide with PR #1");
         assert_eq!(db.events_with(Disposition::Pending).unwrap().len(), 0);
         assert_eq!(db.job_events(id).unwrap(), vec![e.clone()]);
         let other = RepoId::new(ForgeKind::GitHub, "github.com", "x/y");

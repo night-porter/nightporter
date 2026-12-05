@@ -613,7 +613,8 @@ mod tests {
         let repo = crate::forge::RepoId::new(ForgeKind::GitHub, "github.com", "o/r");
         std::fs::create_dir_all(paths.repo_file(&repo).parent().unwrap()).unwrap();
         std::fs::write(paths.repo_file(&repo), "agent = \"codex\"\n").unwrap();
-        std::fs::write(paths.repos_dir().join("github/o/broken.toml"), "agent = \"nope\"\n").unwrap();
+        let broken = crate::forge::RepoId::new(ForgeKind::GitHub, "github.com", "o/broken");
+        std::fs::write(paths.repo_file(&broken), "agent = \"nope\"\n").unwrap();
         let seen = RefCell::new(Vec::new());
         let probe = |f: &[(ForgeKind, String)], a: &[AgentKind]| {
             seen.borrow_mut().push((f.to_vec(), a.to_vec()));

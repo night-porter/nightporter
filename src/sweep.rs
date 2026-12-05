@@ -168,7 +168,7 @@ async fn pickup_repo(ctx: &Ctx, repo: &RepoId, s: &crate::config::RepoSettings, 
     // take both requests and run only one of them.
     let busy = |n: u64| {
         pending.iter().any(|(e, _)| e.repo == *repo && e.number == n && e.target == Target::Issue)
-            || ctx.db(|d| d.pr_busy(repo, n)).unwrap_or(true)
+            || ctx.db(|d| d.pr_busy(repo, Target::Issue, n)).unwrap_or(true)
     };
     let free = crate::forge::pick(items, &pick)
         .into_iter()

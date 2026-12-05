@@ -65,6 +65,10 @@ impl RepoId {
         let (host, path) = rest.split_once('/')?;
         Some(Self::new(ForgeKind::parse(forge)?, host, path))
     }
+    /// Case-insensitive identity match (forges treat owner/repo paths case-insensitively).
+    pub fn eq_ci(&self, other: &Self) -> bool {
+        self.forge == other.forge && self.host.eq_ignore_ascii_case(&other.host) && self.path.eq_ignore_ascii_case(&other.path)
+    }
 }
 
 impl fmt::Display for RepoId {
@@ -159,7 +163,7 @@ pub enum Mode {
 }
 
 /// Kind of thing the event targets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     Pr,
@@ -571,11 +575,25 @@ impl Forge {
         labels: std::collections::HashMap<String, String>,
         sweep_every: std::time::Duration,
     ) {
-        each!(self, g => {
-            g.subscribed = subscribed;
-            g.labels = labels;
-            g.sweep_every = sweep_every;
-        });
+        let subscribed: std::collections::HashSet<String> = subscribed.into_iter().map(|s| s.to_ascii_lowercase()).collect();
+        match self {
+            Forge::GitHub(g) => {
+                g.subscribed = subscribed;
+                g.labels = labels.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
+                g.sweep_every = sweep_every;
+            }
+            Forge::Forgejo(g) => {
+                g.subscribed = subscribed;
+                g.labels = labels.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
+                g.sweep_every = sweep_every;
+            }
+            Forge::GitLab(g) => {
+                g.subscribed = subscribed;
+                // GitLab iterates `labels` to call `/projects/<path>`; keep original path casing.
+                g.labels = labels;
+                g.sweep_every = sweep_every;
+            }
+        }
     }
 
     /// Comments on `number` posted after `since` by the token's own user that are job commands,
