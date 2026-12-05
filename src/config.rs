@@ -106,6 +106,8 @@ pub enum HandoffAgent {
     OpenCode,
     Codex,
     Gemini,
+    /// Antigravity CLI (`agy`).
+    Agy,
     /// pi (<https://github.com/badlogic/pi-mono>).
     Pi,
     /// Cursor CLI (`cursor-agent`).
@@ -122,7 +124,7 @@ pub enum HandoffAgent {
 
 impl HandoffAgent {
     pub const NAMES: &[&str] =
-        &["job", "claude", "opencode", "codex", "gemini", "pi", "cursor", "copilot", "goose", "qwen", "droid", "kiro"];
+        &["job", "claude", "opencode", "codex", "gemini", "agy", "pi", "cursor", "copilot", "goose", "qwen", "droid", "kiro"];
 
     /// `job` → the job's own agent.
     pub fn or_job(self, job: AgentKind) -> Self {
@@ -131,6 +133,7 @@ impl HandoffAgent {
             (Self::Job, AgentKind::OpenCode) => Self::OpenCode,
             (Self::Job, AgentKind::Codex) => Self::Codex,
             (Self::Job, AgentKind::Gemini) => Self::Gemini,
+            (Self::Job, AgentKind::Agy) => Self::Agy,
             (a, _) => a,
         }
     }
@@ -141,6 +144,7 @@ impl HandoffAgent {
             Self::OpenCode => "opencode",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
+            Self::Agy => "agy",
             Self::Pi => "pi",
             Self::Cursor => "cursor-agent",
             Self::Copilot => "copilot",
@@ -157,6 +161,7 @@ impl HandoffAgent {
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex",
             Self::Gemini => "Gemini CLI",
+            Self::Agy => "Antigravity CLI",
             Self::Pi => "pi",
             Self::Cursor => "Cursor CLI",
             Self::Copilot => "Copilot CLI",
@@ -170,8 +175,8 @@ impl HandoffAgent {
     /// The interactive command line with `brief` as the first prompt (the session stays open).
     pub fn argv(self, brief: &str) -> Vec<String> {
         let pre: &[&str] = match self {
-            // A bare prompt makes `gemini` (and its fork `qwen`) answer once and exit; `-i` doesn't.
-            Self::Gemini | Self::Qwen | Self::Copilot => &["-i"],
+            // A bare prompt makes `gemini` (and `qwen`/`agy`) answer once or treat it differently; `-i` stays interactive.
+            Self::Gemini | Self::Agy | Self::Qwen | Self::Copilot => &["-i"],
             Self::OpenCode => &["--prompt"],
             // `-s`: stay in the session after the first message.
             Self::Goose => &["run", "-s", "-t"],
@@ -407,6 +412,7 @@ pub enum AgentKind {
     OpenCode,
     Codex,
     Gemini,
+    Agy,
 }
 
 impl AgentKind {
@@ -416,6 +422,7 @@ impl AgentKind {
             AgentKind::OpenCode => "OpenCode",
             AgentKind::Codex => "Codex",
             AgentKind::Gemini => "Gemini CLI (experimental)",
+            AgentKind::Agy => "Antigravity CLI (experimental)",
         }
     }
     /// Binary name, which is also the config value.
@@ -425,9 +432,11 @@ impl AgentKind {
             AgentKind::OpenCode => "opencode",
             AgentKind::Codex => "codex",
             AgentKind::Gemini => "gemini",
+            AgentKind::Agy => "agy",
         }
     }
-    pub const ALL: [AgentKind; 4] = [AgentKind::Claude, AgentKind::OpenCode, AgentKind::Codex, AgentKind::Gemini];
+    pub const ALL: [AgentKind; 5] = [AgentKind::Claude, AgentKind::OpenCode, AgentKind::Codex, AgentKind::Gemini, AgentKind::Agy];
+    pub const NAMES: &[&str] = &["claude", "opencode", "codex", "gemini", "agy"];
     /// The next agent in [`Self::ALL`] (the TUI's `a` key cycles through them).
     pub fn next(self) -> Self {
         let i = Self::ALL.iter().position(|a| *a == self).unwrap_or(0);

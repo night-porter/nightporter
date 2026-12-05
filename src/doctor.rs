@@ -84,6 +84,7 @@ pub fn tools(forges: &[(ForgeKind, String)], agents: &[AgentKind]) -> Vec<Check>
             AgentKind::Gemini => {
                 "npm install -g @google/gemini-cli   (0.67 or newer; set GEMINI_API_KEY for the daemon or run `gemini` once to log in)"
             }
+            AgentKind::Agy => "install Antigravity CLI (`agy`) and run `agy` once to log in",
         };
         out.push(tool(a.bin(), "--version", fix, false));
     }

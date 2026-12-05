@@ -84,8 +84,8 @@ pub static SETTINGS: &[Setting] = &[
     // Defaults for every repo (each repo file can override them)
     s(
         "defaults.agent",
-        Choice(&["claude", "opencode", "codex", "gemini"]),
-        "Coding agent: Claude Code, OpenCode, Codex or Gemini CLI (experimental).",
+        Choice(crate::config::AgentKind::NAMES),
+        "Coding agent: Claude Code, OpenCode, Codex, Gemini CLI or Antigravity CLI (experimental).",
     ),
     s(
         "defaults.agent_args",

@@ -154,7 +154,7 @@ const MODEL_KEYS: &[&str] = &[
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
 ];
-const MODEL_PREFIXES: &[&str] = &["ANTHROPIC_", "CLAUDE_", "OPENCODE_", "CODEX_"];
+const MODEL_PREFIXES: &[&str] = &["ANTHROPIC_", "CLAUDE_", "OPENCODE_", "CODEX_", "AGY_", "ANTIGRAVITY_"];
 
 fn is_model_key(k: &str) -> bool {
     let u = k.to_ascii_uppercase();
@@ -384,28 +384,12 @@ async fn run_unguarded(kind: AgentKind, s: &RepoSettings, wt: &Path, job_dir: &P
             cmd.stdin(std::process::Stdio::piped()).args(codex_args(s, job_dir, read_only));
         }
         AgentKind::Gemini => {
-            // Fail closed: no run on a version whose sandbox we haven't checked, or on a branch
-            // carrying Gemini config we can't keep out.
-            let v = Command::new(&bin).arg("--version").output().await.with_context(|| format!("start `{bin}` (is it installed?)"))?;
-            let v = String::from_utf8_lossy(&v.stdout);
-            if !v.lines().any(gemini_version_ok) {
-                bail!("Gemini CLI {} is too old: Night Porter needs {}.{} or newer for its sandbox", v.trim(), GEMINI_MIN.0, GEMINI_MIN.1);
-            }
-            if let Some(f) = GEMINI_REPO_CONFIG.iter().find(|f| wt.join(f).exists()) {
-                bail!("the branch has {f}, which Gemini CLI would load as its own configuration; use another agent for this repo");
-            }
-            if let Some(d) = GEMINI_SYSTEM_POLICY_DIRS.iter().map(Path::new).find(|d| has_toml(d)) {
-                bail!("{} holds Gemini CLI policies, which make it ignore Night Porter's policy; use another agent", d.display());
-            }
-            let settings = job_dir.join("gemini-settings.json");
-            std::fs::write(&settings, serde_json::to_vec_pretty(&gemini_settings(s, job_dir))?)?;
-            let policy = job_dir.join("gemini-policy.toml");
-            std::fs::write(&policy, gemini_policy(s, read_only))?;
-            cmd.env("GEMINI_CLI_SYSTEM_SETTINGS_PATH", &settings)
-                .env("GEMINI_SANDBOX", "false")
-                .env_remove("SANDBOX")
-                .stdin(std::process::Stdio::piped())
-                .args(gemini_args(&policy));
+            configure_gemini(&mut cmd, &bin, s, wt, job_dir, read_only).await?;
+        }
+        AgentKind::Agy => {
+            let settings = job_dir.join("agy-settings.json");
+            std::fs::write(&settings, serde_json::to_vec_pretty(&agy_settings(s, read_only))?)?;
+            cmd.stdin(std::process::Stdio::piped()).args(agy_args(s, &settings));
         }
     }
     cmd.args(s.agent_args.for_agent(kind));
@@ -416,9 +400,9 @@ async fn run_unguarded(kind: AgentKind, s: &RepoSettings, wt: &Path, job_dir: &P
         .with_context(|| format!("start `{bin}` (is it installed?)"))?;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
-        let p = prompt.to_string();
+        let payload = if kind == AgentKind::Agy { agy_stdin_payload(prompt)? } else { prompt.to_string() };
         tokio::spawn(async move {
-            let _ = stdin.write_all(p.as_bytes()).await;
+            let _ = stdin.write_all(payload.as_bytes()).await;
         });
     }
     // Kills the agent's whole process group however this ends. The pid file lets
@@ -428,7 +412,7 @@ async fn run_unguarded(kind: AgentKind, s: &RepoSettings, wt: &Path, job_dir: &P
         std::fs::write(job_dir.join(PID_FILE), pid.to_string())?;
     }
     let (out_bytes, err_bytes, status) =
-        collect_output(&mut child, s.timeout, matches!(kind, AgentKind::OpenCode | AgentKind::Codex)).await?;
+        collect_output(&mut child, s.timeout, matches!(kind, AgentKind::OpenCode | AgentKind::Codex | AgentKind::Agy)).await?;
     let stdout = String::from_utf8_lossy(&out_bytes).to_string();
     let stderr = String::from_utf8_lossy(&err_bytes).to_string();
     std::fs::write(job_dir.join("agent.out"), format!("{stdout}\n--- stderr ---\n{stderr}"))?;
@@ -585,6 +569,32 @@ pub fn gemini_policy(s: &RepoSettings, read_only: bool) -> String {
     toml::to_string(&json!({ "rule": rules })).unwrap_or_default()
 }
 
+/// Fail closed: refuse Gemini CLI versions whose sandbox we haven't checked or branches with
+/// workspace/system Gemini config we can't override.
+async fn configure_gemini(cmd: &mut Command, bin: &str, s: &RepoSettings, wt: &Path, job_dir: &Path, read_only: bool) -> Result<()> {
+    let v = Command::new(bin).arg("--version").output().await.with_context(|| format!("start `{bin}` (is it installed?)"))?;
+    let v = String::from_utf8_lossy(&v.stdout);
+    if !v.lines().any(gemini_version_ok) {
+        bail!("Gemini CLI {} is too old: Night Porter needs {}.{} or newer for its sandbox", v.trim(), GEMINI_MIN.0, GEMINI_MIN.1);
+    }
+    if let Some(f) = GEMINI_REPO_CONFIG.iter().find(|f| wt.join(f).exists()) {
+        bail!("the branch has {f}, which Gemini CLI would load as its own configuration; use another agent for this repo");
+    }
+    if let Some(d) = GEMINI_SYSTEM_POLICY_DIRS.iter().map(Path::new).find(|d| has_toml(d)) {
+        bail!("{} holds Gemini CLI policies, which make it ignore Night Porter's policy; use another agent", d.display());
+    }
+    let settings = job_dir.join("gemini-settings.json");
+    std::fs::write(&settings, serde_json::to_vec_pretty(&gemini_settings(s, job_dir))?)?;
+    let policy = job_dir.join("gemini-policy.toml");
+    std::fs::write(&policy, gemini_policy(s, read_only))?;
+    cmd.env("GEMINI_CLI_SYSTEM_SETTINGS_PATH", &settings)
+        .env("GEMINI_SANDBOX", "false")
+        .env_remove("SANDBOX")
+        .stdin(std::process::Stdio::piped())
+        .args(gemini_args(&policy));
+    Ok(())
+}
+
 /// `gemini` arguments. The prompt arrives on stdin, which Gemini CLI puts before `-p`'s text.
 /// No extensions, no MCP servers (the allow list names one that can't exist), no YOLO.
 fn gemini_args(policy: &Path) -> Vec<String> {
@@ -606,6 +616,98 @@ fn gemini_args(policy: &Path) -> Vec<String> {
     .to_vec();
     a.push(policy.to_string_lossy().into());
     a
+}
+
+/// Session-only `--settings` payload for Antigravity CLI (`agy`). Denies dangerous shell commands,
+/// browser/web tools, and write tools during read-only steps.
+fn agy_settings(s: &RepoSettings, read_only: bool) -> serde_json::Value {
+    let mut deny: Vec<String> = DENIED.iter().map(|c| format!("run_command({c}:*)")).collect();
+    deny.extend(["search_web", "read_url_content", "open_browser_url", "browser_subagent", "call_mcp_tool"].into_iter().map(String::from));
+    if read_only {
+        deny.extend(WRITE_GIT.iter().map(|c| format!("run_command({c}:*)")));
+        deny.extend(
+            ["write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit", "notebook_execution"]
+                .into_iter()
+                .map(String::from),
+        );
+    }
+    let mut root = json!({
+        "permissions": {
+            "deny": deny
+        }
+    });
+    if s.sandbox {
+        root["sandbox"] = json!({ "enabled": true });
+    }
+    root
+}
+
+/// `agy` CLI arguments for non-interactive `stream-json` stdin/stdout print mode.
+fn agy_args(s: &RepoSettings, settings: &Path) -> Vec<String> {
+    let mut a: Vec<String> =
+        ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--print-timeout"]
+            .map(String::from)
+            .to_vec();
+    a.push(format!("{}s", s.timeout.as_secs().max(1)));
+    if s.sandbox {
+        a.push("--sandbox".into());
+    }
+    a.push("--settings".into());
+    a.push(settings.to_string_lossy().into());
+    a
+}
+
+/// One NDJSON user-turn message for `agy --input-format stream-json`.
+fn agy_stdin_payload(prompt: &str) -> Result<String> {
+    let mut line = serde_json::to_string(&json!({
+        "event": "user",
+        "message": { "role": "user", "content": prompt }
+    }))?;
+    line.push('\n');
+    Ok(line)
+}
+
+/// Parse `agy --output-format stream-json` NDJSON (or plain `json`) output into its final response.
+fn parse_agy_output(stdout: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct EventLine {
+        #[serde(default)]
+        event: String,
+        #[serde(default)]
+        result: Option<AgyResult>,
+    }
+    #[derive(Deserialize)]
+    struct AgyResult {
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        response: String,
+        #[serde(default)]
+        error: Option<serde_json::Value>,
+    }
+    let mut final_res: Option<AgyResult> = None;
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Ok(ev) = serde_json::from_str::<EventLine>(line)
+            && ev.event == "result"
+            && let Some(r) = ev.result
+        {
+            final_res = Some(r);
+        }
+    }
+    let r = match final_res {
+        Some(r) => r,
+        None => serde_json::from_str::<AgyResult>(stdout.trim()).context("agy output did not contain a stream-json result event")?,
+    };
+    if let Some(e) = r.error {
+        let msg = e.as_str().map_or_else(|| e.to_string(), str::to_string);
+        if !msg.is_empty() {
+            bail!("agent reported an error: {}", tail(&msg, 400));
+        }
+    }
+    if !r.status.is_empty() && !r.status.eq_ignore_ascii_case("SUCCESS") {
+        bail!("agent finished with status {}", r.status);
+    }
+    Ok(r.response)
 }
 
 const PID_FILE: &str = "agent.pid";
@@ -682,6 +784,7 @@ pub fn parse_output(kind: AgentKind, stdout: &str) -> Result<Outcome> {
             }
             (r.response, None)
         }
+        AgentKind::Agy => (parse_agy_output(stdout)?, None),
         AgentKind::OpenCode | AgentKind::Codex => (stdout.to_string(), None),
     };
     let block = last_block(&text).context("agent did not end with a ```nightporter block")?;
@@ -749,7 +852,8 @@ mod tests {
         assert_eq!(parse_output(AgentKind::Codex, out).unwrap().summary, "ok");
         assert_eq!(AgentKind::Claude.next().next(), AgentKind::Codex);
         assert_eq!(AgentKind::Codex.next(), AgentKind::Gemini);
-        assert_eq!(AgentKind::Gemini.next(), AgentKind::Claude);
+        assert_eq!(AgentKind::Gemini.next(), AgentKind::Agy);
+        assert_eq!(AgentKind::Agy.next(), AgentKind::Claude);
     }
 
     #[test]
@@ -867,5 +971,39 @@ mod tests {
         assert_eq!(head, b"0123456789ab");
         let tail = read_capped(&data[..], 12, true).await.unwrap();
         assert_eq!(tail, b"456789abcdef");
+    }
+
+    #[test]
+    fn agy_runs_stream_json_with_sandbox_and_parses_ndjson() {
+        let s = crate::config::Config::parse("").unwrap().resolve(None).unwrap();
+        let a = agy_args(&s, Path::new("/j/agy-settings.json")).join(" ");
+        assert!(a.contains("--input-format stream-json --output-format stream-json"), "{a}");
+        assert!(a.contains("--disable-slash-commands") && a.contains("--sandbox"), "{a}");
+        assert!(a.contains("--settings /j/agy-settings.json"), "{a}");
+
+        let off = crate::config::Config::parse("[defaults]\nsandbox = false").unwrap().resolve(None).unwrap();
+        assert!(!agy_args(&off, Path::new("/j/agy-settings.json")).contains(&"--sandbox".to_string()));
+
+        let ro = agy_settings(&s, true);
+        assert!(ro["permissions"]["deny"].to_string().contains("write_to_file"));
+        assert!(ro["permissions"]["deny"].to_string().contains("run_command(git push:*)"));
+        assert_eq!(ro["sandbox"]["enabled"].as_bool(), Some(true));
+
+        let payload = agy_stdin_payload("Fix #1").unwrap();
+        assert!(payload.ends_with('\n'));
+        let parsed_in: serde_json::Value = serde_json::from_str(payload.trim()).unwrap();
+        assert_eq!(parsed_in["event"], "user");
+        assert_eq!(parsed_in["message"]["content"], "Fix #1");
+
+        let ndjson = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"c1\"}\n",
+            "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"Done\\n```nightporter\\n{\\\"summary\\\":\\\"fixed\\\",\\\"replies\\\":[]}\\n```\"}}\n"
+        );
+        let o = parse_output(AgentKind::Agy, ndjson).unwrap();
+        assert_eq!(o.summary, "fixed");
+
+        let err_ndjson = "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"quota exceeded\"}}\n";
+        let err = parse_output(AgentKind::Agy, err_ndjson).unwrap_err().to_string();
+        assert!(err.contains("quota exceeded"), "{err}");
     }
 }
