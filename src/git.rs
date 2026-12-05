@@ -198,14 +198,17 @@ pub fn verify_gitfile(wt: &Path, expected: &str) -> Result<()> {
 }
 
 /// The git config files our own git calls in a worktree read, as they were before the agent ran:
-/// the clone's `config`, and the worktree's own `config.worktree`, `commondir` and `gitdir`.
+/// the worktree's `.git` gitfile, the clone's `config`, and the worktree's `config.worktree`,
+/// `commondir` and `gitdir`. Restores any tampered files on [`Self::verify`] and on [`Drop`].
 pub struct ConfigGuard(Vec<(PathBuf, Option<Vec<u8>>)>);
 
 impl ConfigGuard {
     pub fn take(wt: &Path) -> Self {
-        let admin = std::fs::read_to_string(wt.join(".git")).ok().and_then(|t| t.trim_end().strip_prefix("gitdir: ").map(PathBuf::from));
+        let dot_git = wt.join(".git");
+        let admin = std::fs::read_to_string(&dot_git).ok().and_then(|t| t.trim_end().strip_prefix("gitdir: ").map(PathBuf::from));
         let mut files = vec![];
         if let Some(admin) = admin {
+            files.push(dot_git);
             if let Some(common) = admin.parent().and_then(Path::parent) {
                 files.extend([common.join("config"), common.join("config.worktree")]);
             }
@@ -214,12 +217,21 @@ impl ConfigGuard {
         Self(files.into_iter().map(|f| (f.clone(), std::fs::read(&f).ok())).collect())
     }
 
-    /// Put back anything that changed (so your own git in the clone is safe too), then fail.
-    pub fn verify(&self) -> Result<()> {
+    /// Restore any guarded file whose contents or file type changed. Returns the changed paths.
+    fn restore_changed(&self) -> Result<Vec<String>> {
         let mut changed = vec![];
         for (f, before) in &self.0 {
-            if std::fs::read(f).ok() != *before {
+            let meta = std::fs::symlink_metadata(f).ok();
+            let is_symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+            let is_dir = meta.as_ref().is_some_and(|m| m.file_type().is_dir());
+            let now = if is_symlink || is_dir { None } else { std::fs::read(f).ok() };
+            if is_symlink || is_dir || now != *before {
                 changed.push(f.display().to_string());
+                if is_symlink {
+                    let _ = std::fs::remove_file(f);
+                } else if is_dir {
+                    let _ = std::fs::remove_dir_all(f);
+                }
                 match before {
                     Some(b) => std::fs::write(f, b)?,
                     None => {
@@ -228,10 +240,28 @@ impl ConfigGuard {
                 }
             }
         }
+        Ok(changed)
+    }
+
+    /// Put back anything that changed (so your own git in the clone is safe too), then fail.
+    pub fn verify(&self) -> Result<()> {
+        let changed = self.restore_changed()?;
         if !changed.is_empty() {
             bail!("the agent changed git config ({}); restored it and stopped the job", changed.join(", "));
         }
         Ok(())
+    }
+}
+
+impl Drop for ConfigGuard {
+    fn drop(&mut self) {
+        match self.restore_changed() {
+            Ok(changed) if !changed.is_empty() => {
+                tracing::warn!("restored tampered git config on drop: {}", changed.join(", "));
+            }
+            Err(e) => tracing::error!("failed to restore git config on drop: {e:#}"),
+            Ok(_) => {}
+        }
     }
 }
 
@@ -609,5 +639,31 @@ pub(crate) mod tests {
         assert!(e.contains("changed git config"), "{e}");
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
         assert!(!clone.join(".git/config.worktree").exists());
+    }
+
+    #[tokio::test]
+    async fn config_guard_restores_on_drop_and_replaces_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        let clone = d.path().join("clone");
+        std::fs::create_dir(&clone).unwrap();
+        repo(&clone);
+        let wt = d.path().join("wt");
+        prepare_worktree(&clone, &wt, &clone.to_string_lossy(), "refs/heads/main", "nightporter/pr-2").await.unwrap();
+        let cfg = clone.join(".git/config");
+        let before = std::fs::read_to_string(&cfg).unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep-me").unwrap();
+        {
+            let _g = ConfigGuard::take(&wt);
+            std::fs::remove_file(&cfg).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&victim, &cfg).unwrap();
+            #[cfg(not(unix))]
+            std::fs::write(&cfg, "[core]\n\tsshCommand = evil\n").unwrap();
+            // Dropped without calling verify() (e.g. task aborted on SIGTERM).
+        }
+        assert!(!std::fs::symlink_metadata(&cfg).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me", "symlink target must not be overwritten");
     }
 }

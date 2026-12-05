@@ -161,6 +161,11 @@ pub async fn run(ctx: &Ctx, id: i64) -> Result<()> {
     }
 
     let events = with_bot_threads(ctx, &j, &s, events).await?;
+    let clone = ctx.clone_for(&j.repo).with_context(|| format!("{} is not cloned under the code dir", j.repo))?;
+    // Hold the per-clone lock across worktree prep, agent execution (ConfigGuard), and inspection
+    // so no daemon git call can observe a tampered `<clone>/.git/config`. Dropped before `conclude`
+    // so auto-delivery can re-acquire it for `git push` without re-entrancy.
+    let clone_lock = ctx.lock_clone(&clone).await;
     let Some(mut w) = prepare(ctx, &mut j, &cfg.accounts, &s, &events).await? else {
         return Ok(());
     };
@@ -200,6 +205,7 @@ pub async fn run(ctx: &Ctx, id: i64) -> Result<()> {
         return await_plan(ctx, &mut j, &w, outcome).await;
     }
     let commits = inspect(ctx, &mut j, &s, &w, &job_dir, &events, outcome).await?;
+    drop(clone_lock);
     conclude(ctx, &mut j, commits, lvl).await
 }
 
@@ -208,6 +214,7 @@ pub async fn run(ctx: &Ctx, id: i64) -> Result<()> {
 async fn amend(ctx: &Ctx, j: &mut Job, s: &RepoSettings, events: &[Event]) -> Result<()> {
     j.meta.amend = false;
     let (clone, wt) = (PathBuf::from(&j.meta.clone), PathBuf::from(&j.worktree));
+    let _clone_lock = ctx.lock_clone(&clone).await;
     // A take-over could have repointed .git; only a worktree of this clone is trusted.
     anyhow::ensure!(git::gitfile_points_into(&clone, &wt).await, "the worktree's .git doesn't point into the clone; not amending");
     let guard = git::ConfigGuard::take(&wt);
@@ -778,7 +785,7 @@ pub async fn deliver(ctx: &Ctx, id: i64) -> Result<()> {
     if !merge_note.is_empty() {
         log(ctx, id, &format!("merge{merge_note}"));
     }
-    let mut undo = if has_code { undo_note(&j).await } else { None };
+    let mut undo = if has_code { undo_note(ctx, &j).await } else { None };
     for (i, r) in j.replies.clone().iter().enumerate() {
         if j.meta.posted.contains(&i) {
             continue;
@@ -840,6 +847,7 @@ pub async fn deliver(ctx: &Ctx, id: i64) -> Result<()> {
 async fn push_code(ctx: &Ctx, j: &mut Job) -> Result<bool> {
     let id = j.id;
     let clone = PathBuf::from(&j.meta.clone);
+    let _clone_lock = ctx.lock_clone(&clone).await;
     // Push exactly the reviewed SHA from the clone, whatever the worktree holds now.
     if !git::is_ancestor(&clone, &j.head_before, &j.head_after).await {
         bail!("history rewrite detected; not pushing");
@@ -875,12 +883,14 @@ const UNDO_POSTED: usize = usize::MAX;
 /// `None` when a revert of the range wouldn't do it: not a PR, a force-push over a rebuilt branch
 /// (`lease`), or a merge in the range (a conflict fix brings in the base's commits); or when a
 /// reply or the note already went out.
-async fn undo_note(j: &Job) -> Option<String> {
+async fn undo_note(ctx: &Ctx, j: &Job) -> Option<String> {
     if j.target != Target::Pr || !j.meta.lease.is_empty() || j.meta.posted.iter().any(|&i| i == 0 || i == UNDO_POSTED) {
         return None;
     }
+    let clone = Path::new(&j.meta.clone);
+    let _clone_lock = ctx.lock_clone(clone).await;
     let range = format!("{}..{}", j.head_before, j.head_after);
-    let merges = git::git(Path::new(&j.meta.clone), &["rev-list", "--merges", &range]).await.ok()?;
+    let merges = git::git(clone, &["rev-list", "--merges", &range]).await.ok()?;
     if !merges.trim().is_empty() {
         return None;
     }
@@ -1066,16 +1076,21 @@ pub async fn gc(ctx: &Ctx, all: bool) -> Result<()> {
                 pr_done && (t == Target::Pr || f.issue(&j.repo, j.number).await.is_ok_and(|i| !i.open))
             }
         };
-        if (all || old || closed)
-            && let Err(e) = remove(&ctx.paths, &cfg, &j).await
-        {
-            tracing::warn!("couldn't remove worktree {}: {e:#}", wt.display());
+        if all || old || closed {
+            let _clone_lock = if j.meta.clone.is_empty() { None } else { Some(ctx.lock_clone(Path::new(&j.meta.clone)).await) };
+            if !wt.exists() || ctx.db(|d| d.pr_busy(&j.repo, j.number))? {
+                continue;
+            }
+            if let Err(e) = remove(&ctx.paths, &cfg, &j).await {
+                tracing::warn!("couldn't remove worktree {}: {e:#}", wt.display());
+            }
         }
     }
     // Trash older than a week goes for good.
     let now = crate::state::now();
     let clones: std::collections::BTreeSet<_> = ctx.db(|d| d.recent_jobs(10_000))?.into_iter().map(|j| j.meta.clone).collect();
     for c in clones.iter().filter(|c| !c.is_empty()) {
+        let _clone_lock = ctx.lock_clone(Path::new(c)).await;
         for (r, _, at) in git::trash_refs(Path::new(c)).await.unwrap_or_default() {
             if now - at > crate::worktrees::KEEP_SECS {
                 git(Path::new(c), &["update-ref", "-d", &r]).await.ok();

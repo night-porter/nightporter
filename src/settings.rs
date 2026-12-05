@@ -112,7 +112,7 @@ pub static SETTINGS: &[Setting] = &[
     s("defaults.debounce", Text, "Quiet time before a batch of activity becomes a job, e.g. 2m."),
     s("defaults.allow_commands", List, "Commands the agent may run (prefix match), e.g. npm test, cargo test"),
     s("defaults.timeout", Text, "Time limit per agent run and per env command, e.g. 30m."),
-    s("defaults.max_concurrent", Int, "Running jobs per repo. Empty = unlimited."),
+    s("defaults.max_concurrent", Int, "Running jobs per repo. Empty = 1."),
     s("defaults.max_ci_attempts", Int, "Automatic CI-fix attempts before giving up."),
     risky("defaults.ci_auto", Bool, "true", "Let CI-failure jobs run at auto. CI output is untrusted text, so off by default."),
     s("defaults.max_budget_usd", Float, "Spending cap per run in USD (Claude Code only). Empty = none."),

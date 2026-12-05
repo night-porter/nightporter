@@ -1053,7 +1053,7 @@ impl RepoSettings {
     }
 
     pub fn concurrency(&self) -> usize {
-        self.max_concurrent.unwrap_or(usize::MAX).max(1)
+        self.max_concurrent.unwrap_or(1).max(1)
     }
 }
 
@@ -1545,5 +1545,13 @@ mod tests {
         // Invalid edits are rejected before writing.
         assert!(edit_file(&p, |d| d["level"] = toml_edit::value("yolo")).is_err());
         assert!(std::fs::read_to_string(&p).unwrap().contains("auto"));
+    }
+
+    #[test]
+    fn default_repo_concurrency_is_one() {
+        let s = Config::parse("").unwrap().resolve(None).unwrap();
+        assert_eq!(s.concurrency(), 1);
+        let s2 = Config::parse("[defaults]\nmax_concurrent = 3\n").unwrap().resolve(None).unwrap();
+        assert_eq!(s2.concurrency(), 3);
     }
 }
