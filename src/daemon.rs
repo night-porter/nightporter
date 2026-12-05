@@ -21,6 +21,8 @@ pub struct Ctx {
     clones: RwLock<Arc<CloneMap>>,
     /// Jobs with a task in flight, and their repo (for per-repo limits).
     running: Mutex<HashMap<i64, RepoId>>,
+    /// Per-clone lock serialising daemon git operations and agent runs against `<clone>/.git`.
+    clone_locks: Mutex<HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// Last time a recurring warning was logged, so the 5s loop doesn't spam.
     warned: Mutex<HashMap<String, i64>>,
 }
@@ -41,6 +43,13 @@ impl Ctx {
     }
     pub fn clones(&self) -> Arc<CloneMap> {
         self.clones.read().unwrap().clone()
+    }
+    /// Serialise access to a local clone's `.git` dir across concurrent jobs, deliveries and GC,
+    /// so no daemon `git` call runs while an agent holds write access to `<clone>/.git`.
+    pub async fn lock_clone(&self, clone: &std::path::Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = std::fs::canonicalize(clone).unwrap_or_else(|_| clone.to_path_buf());
+        let lock = self.clone_locks.lock().unwrap().entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
+        lock.lock_owned().await
     }
     /// Log a warning at most once per `secs` for the same key.
     pub fn warn_every(&self, key: &str, secs: i64, msg: &str) {
@@ -136,6 +145,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         forges,
         clones: RwLock::new(Arc::new(clones)),
         running: Mutex::new(HashMap::new()),
+        clone_locks: Mutex::new(HashMap::new()),
         warned: Mutex::new(HashMap::new()),
     });
 
@@ -695,8 +705,8 @@ fn start_jobs(ctx: &Arc<Ctx>) -> Result<()> {
             }
         };
         let same_repo = ctx.running.lock().unwrap().values().filter(|r| **r == j.repo).count();
-        let repo_max = if burst.is_some() { s.concurrency() * 2 } else { s.concurrency() };
-        if j.status == JobStatus::Queued && !j.meta.front && same_repo >= repo_max {
+        let repo_max = if burst.is_some() { s.concurrency().saturating_mul(2) } else { s.concurrency() };
+        if (j.status == JobStatus::Approved && same_repo > 0) || (j.status == JobStatus::Queued && !j.meta.front && same_repo >= repo_max) {
             continue;
         }
         if j.status == JobStatus::Queued {
@@ -737,6 +747,7 @@ pub async fn offline_ctx(paths: &Paths, cfg: Config) -> Result<Ctx> {
         forges,
         clones: RwLock::new(Arc::new(clones)),
         running: Mutex::new(HashMap::new()),
+        clone_locks: Mutex::new(HashMap::new()),
         warned: Mutex::new(HashMap::new()),
     })
 }
@@ -750,6 +761,7 @@ pub fn test_ctx(paths: Paths, cfg: Config, clones: CloneMap) -> Ctx {
         forges: HashMap::new(),
         clones: RwLock::new(Arc::new(clones)),
         running: Mutex::new(HashMap::new()),
+        clone_locks: Mutex::new(HashMap::new()),
         warned: Mutex::new(HashMap::new()),
     }
 }
@@ -1044,5 +1056,43 @@ mod tests {
         let mut ev_ids: Vec<String> = ctx.db(|d| d.job_events(queued[0].id)).unwrap().into_iter().map(|e| e.id).collect();
         ev_ids.sort();
         assert_eq!(ev_ids, vec!["b1", "h1"]);
+    }
+
+    #[tokio::test]
+    async fn approved_delivery_waits_while_another_job_runs_on_same_repo() {
+        let (_d, ctx, repo) = setup("subscribed = true");
+        let ctx = Arc::new(ctx);
+        let running_id = ctx.db(|d| d.create_job(&repo, Target::Pr, 1, "my_prs", "draft", &[])).unwrap();
+        let approved_id = ctx.db(|d| d.create_job(&repo, Target::Pr, 2, "my_prs", "draft", &[])).unwrap();
+        ctx.db(|d| d.set_status(running_id, JobStatus::Running)).unwrap();
+        ctx.db(|d| d.set_status(approved_id, JobStatus::Approved)).unwrap();
+        ctx.running.lock().unwrap().insert(running_id, repo.clone());
+        start_jobs(&ctx).unwrap();
+        assert!(
+            !ctx.running.lock().unwrap().contains_key(&approved_id),
+            "approved delivery must not overlap an active job on the same clone"
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_clone_serializes_concurrent_access() {
+        let (d, ctx, _repo) = setup("subscribed = true");
+        let clone = d.path().join("clone");
+        std::fs::create_dir_all(&clone).unwrap();
+        let ctx = Arc::new(ctx);
+        let g = ctx.lock_clone(&clone).await;
+        let c2 = ctx.clone();
+        let p2 = clone.join(".");
+        let acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let a2 = acquired.clone();
+        let waiter = tokio::spawn(async move {
+            let _g2 = c2.lock_clone(&p2).await;
+            a2.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!acquired.load(std::sync::atomic::Ordering::SeqCst));
+        drop(g);
+        waiter.await.unwrap();
+        assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
