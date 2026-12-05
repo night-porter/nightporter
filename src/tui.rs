@@ -199,7 +199,9 @@ impl App {
                         setup_then_pause(&self.paths);
                         "setup finished".into()
                     }
-                    Suspend::Editor(path) => crate::settings::edit_in_editor(&path).unwrap_or_else(|e| format!("error: {e:#}")),
+                    Suspend::Editor(path) => {
+                        crate::settings::edit_in_editor(&self.paths, &path).unwrap_or_else(|e| format!("error: {e:#}"))
+                    }
                     Suspend::Replies(id) => actions::edit_replies(&self.paths, &self.db, id).unwrap_or_else(|e| format!("error: {e:#}")),
                 };
                 *term = ratatui::init();

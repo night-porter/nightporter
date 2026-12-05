@@ -145,7 +145,7 @@ pub async fn run(paths: Paths) -> Result<()> {
 
     let mut next_poll: HashMap<(ForgeKind, String), Instant> = HashMap::new();
     let mut last_scan = Instant::now();
-    let mut last_housekeeping = Instant::now().checked_sub(Duration::from_secs(3600)).unwrap();
+    let mut last_housekeeping: Option<Instant> = None;
     let mut last_jira: Option<Instant> = None;
     let jira_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -183,8 +183,8 @@ pub async fn run(paths: Paths) -> Result<()> {
         if let Err(e) = start_jobs(&ctx) {
             tracing::error!("start jobs: {e:#}");
         }
-        if last_housekeeping.elapsed() > Duration::from_secs(3600) {
-            last_housekeeping = Instant::now();
+        if last_housekeeping.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+            last_housekeeping = Some(Instant::now());
             let c = ctx.clone();
             tokio::spawn(async move {
                 if let Err(e) = job::housekeeping(&c).await {
@@ -588,41 +588,8 @@ pub fn dispatch(ctx: &Ctx) -> Result<()> {
         let verb = evs.iter().find_map(|(e, _)| e.verb);
         let mode = if verb.is_some() { Mode::Maintainer } else { Mode::MyPrs };
         let ids: Vec<String> = evs.iter().map(|(e, _)| e.id.clone()).collect();
-        // Review-bot loop guard: each push can bring a fresh bot review. Only the bot's events
-        // are dropped; a person's comments in the same batch go out on the next tick.
-        let bot_ids: Vec<&String> = evs.iter().filter(|(e, _)| e.is_bot).map(|(e, _)| &e.id).collect();
-        if !bot_ids.is_empty() {
-            let rounds = ctx.db(|d| d.bot_rounds(&repo, n))?;
-            if rounds >= s.max_ci_attempts {
-                for id in bot_ids {
-                    ctx.db(|d| d.move_event(id, Disposition::Pending, Disposition::Dropped, "review-bot rounds exhausted"))?;
-                }
-                let msg = format!("review bot still has comments after {rounds} rounds; stopped fixing them");
-                ctx.notify(&repo, &notify::Event::about(Kind::Failed, &repo, evs[0].0.target, n, &msg));
-                continue;
-            }
-            ctx.db(|d| d.set_bot_rounds(&repo, n, rounds + 1))?;
-        }
-        // CI-fix loop guard.
-        if evs.iter().any(|(e, _)| e.trigger == Trigger::CiFailure) {
-            let tries = ctx.db(|d| d.ci_attempts(&repo, n))?;
-            let failure = ci_failure_key(evs.iter().map(|(e, _)| e).filter(|e| e.trigger == Trigger::CiFailure));
-            // The last fix changed nothing CI can see: another run would burn the same tokens.
-            let same = tries > 0 && !failure.is_empty() && ctx.db(|d| d.ci_failure(&repo, n))? == failure;
-            if tries >= s.max_ci_attempts || same {
-                let (reason, msg) = if same {
-                    ("same CI failure as last attempt", "CI fails the same way after the last fix; stopped retrying".to_string())
-                } else {
-                    ("CI-fix attempts exhausted", format!("CI still failing after {tries} attempts; stopped retrying"))
-                };
-                for id in &ids {
-                    ctx.db(|d| d.move_event(id, Disposition::Pending, Disposition::Dropped, reason))?;
-                }
-                ctx.notify(&repo, &notify::Event::about(Kind::Failed, &repo, evs[0].0.target, n, &msg));
-                continue;
-            }
-            ctx.db(|d| d.set_ci_attempts(&repo, n, tries + 1))?;
-            ctx.db(|d| d.set_ci_failure(&repo, n, &failure))?;
+        if !check_loop_guards(ctx, &repo, n, &s, &evs)? {
+            continue;
         }
         let kinds: Vec<_> = match verb {
             Some(_) => crate::config::JobKind::of(verb, []).into_iter().collect(),
@@ -651,6 +618,56 @@ pub fn dispatch(ctx: &Ctx) -> Result<()> {
         tracing::info!("job {id}: {} ({} event(s), {})", crate::state::place(&repo, n, meta.jira.as_ref()), ids.len(), level.as_str());
     }
     Ok(())
+}
+
+/// Review-bot and CI-fix loop guards. Drops only the offending events (so human comments in the
+/// same batch still dispatch on the next tick) and records counters only when both guards pass.
+fn check_loop_guards(ctx: &Ctx, repo: &RepoId, n: u64, s: &crate::config::RepoSettings, evs: &[(Event, i64)]) -> Result<bool> {
+    let bot_ids: Vec<&String> = evs.iter().filter(|(e, _)| e.is_bot).map(|(e, _)| &e.id).collect();
+    let next_bot_rounds = if bot_ids.is_empty() {
+        None
+    } else {
+        let rounds = ctx.db(|d| d.bot_rounds(repo, n))?;
+        if rounds >= s.max_ci_attempts {
+            for id in bot_ids {
+                ctx.db(|d| d.move_event(id, Disposition::Pending, Disposition::Dropped, "review-bot rounds exhausted"))?;
+            }
+            let msg = format!("review bot still has comments after {rounds} rounds; stopped fixing them");
+            ctx.notify(repo, &notify::Event::about(Kind::Failed, repo, evs[0].0.target, n, &msg));
+            return Ok(false);
+        }
+        Some(rounds + 1)
+    };
+    let ci_ids: Vec<&String> = evs.iter().filter(|(e, _)| e.trigger == Trigger::CiFailure).map(|(e, _)| &e.id).collect();
+    let next_ci = if ci_ids.is_empty() {
+        None
+    } else {
+        let tries = ctx.db(|d| d.ci_attempts(repo, n))?;
+        let failure = ci_failure_key(evs.iter().map(|(e, _)| e).filter(|e| e.trigger == Trigger::CiFailure));
+        // The last fix changed nothing CI can see: another run would burn the same tokens.
+        let same = tries > 0 && !failure.is_empty() && ctx.db(|d| d.ci_failure(repo, n))? == failure;
+        if tries >= s.max_ci_attempts || same {
+            let (reason, msg) = if same {
+                ("same CI failure as last attempt", "CI fails the same way after the last fix; stopped retrying".to_string())
+            } else {
+                ("CI-fix attempts exhausted", format!("CI still failing after {tries} attempts; stopped retrying"))
+            };
+            for id in ci_ids {
+                ctx.db(|d| d.move_event(id, Disposition::Pending, Disposition::Dropped, reason))?;
+            }
+            ctx.notify(repo, &notify::Event::about(Kind::Failed, repo, evs[0].0.target, n, &msg));
+            return Ok(false);
+        }
+        Some((tries + 1, failure))
+    };
+    if let Some(rounds) = next_bot_rounds {
+        ctx.db(|d| d.set_bot_rounds(repo, n, rounds))?;
+    }
+    if let Some((tries, failure)) = next_ci {
+        ctx.db(|d| d.set_ci_attempts(repo, n, tries))?;
+        ctx.db(|d| d.set_ci_failure(repo, n, &failure))?;
+    }
+    Ok(true)
 }
 
 /// Start queued and approved jobs within concurrency limits.
@@ -1000,5 +1017,32 @@ mod tests {
         intake(&ctx, &cfg, "me", ev(&repo, "1", "alice", Role::Member, Trigger::Comment)).await.unwrap();
         dispatch(&ctx).unwrap();
         assert!(ctx.db(|d| d.jobs_with(JobStatus::Queued)).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ci_cap_drops_only_ci_events_and_keeps_bot_budget() {
+        let (_d, ctx, repo) = setup("subscribed = true\nmax_ci_attempts = 1\n[trust]\nallow_bots = [\"rev[bot]\"]");
+        let cfg = ctx.cfg();
+        // Exhaust the single CI attempt.
+        intake(&ctx, &cfg, "me", ev(&repo, "ci1", "me", Role::Owner, Trigger::CiFailure)).await.unwrap();
+        dispatch(&ctx).unwrap();
+        let jobs = ctx.db(|d| d.jobs_with(JobStatus::Queued)).unwrap();
+        assert_eq!(jobs.len(), 1);
+        ctx.db(|d| d.set_status(jobs[0].id, JobStatus::Done)).unwrap();
+        // Batch containing a CI failure + a bot comment + a human comment: CI cap trips,
+        // only CI event is dropped, bot rounds aren't consumed, and the remaining comments dispatch next tick.
+        intake(&ctx, &cfg, "me", ev(&repo, "ci2", "me", Role::Owner, Trigger::CiFailure)).await.unwrap();
+        intake(&ctx, &cfg, "me", Event { is_bot: true, ..ev(&repo, "b1", "rev[bot]", Role::None, Trigger::ReviewComment) }).await.unwrap();
+        intake(&ctx, &cfg, "me", ev(&repo, "h1", "alice", Role::Member, Trigger::Comment)).await.unwrap();
+        dispatch(&ctx).unwrap();
+        assert!(ctx.db(|d| d.jobs_with(JobStatus::Queued)).unwrap().is_empty());
+        assert_eq!(ctx.db(|d| d.bot_rounds(&repo, 7)).unwrap(), 0, "dropped CI batch must not burn bot_rounds");
+        // Next tick dispatches the human + bot comments cleanly.
+        dispatch(&ctx).unwrap();
+        let queued = ctx.db(|d| d.jobs_with(JobStatus::Queued)).unwrap();
+        assert_eq!(queued.len(), 1);
+        let mut ev_ids: Vec<String> = ctx.db(|d| d.job_events(queued[0].id)).unwrap().into_iter().map(|e| e.id).collect();
+        ev_ids.sort();
+        assert_eq!(ev_ids, vec!["b1", "h1"]);
     }
 }

@@ -248,6 +248,16 @@ pub fn protected_globs(c: &Checks) -> impl Iterator<Item = &str> {
     BUILTIN_PROTECTED.iter().copied().filter(move |g| !(skip_env && *g == ENV_VARIANTS)).chain(c.protected.iter().map(String::as_str))
 }
 
+/// Validate every user-supplied glob in `checks.protected` and `checks.hold`.
+pub fn validate_globs(c: &Checks) -> anyhow::Result<()> {
+    for (field, list) in [("checks.protected", &c.protected), ("checks.hold", &c.hold)] {
+        for pat in list {
+            GlobBuilder::new(pat).case_insensitive(true).build().map_err(|e| anyhow::anyhow!("invalid glob {pat:?} in {field}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn globs(c: &Checks) -> GlobSet {
     glob_set(protected_globs(c))
 }
@@ -579,5 +589,14 @@ mod tests {
         assert!(blocking_failed(&run(&cfg(), &d, None, &[])));
         let d = diff(&[("src/a.rs", 1)], "");
         assert!(blocking_failed(&run(&cfg(), &d, None, &["see ghp_abcdefghijklmnopqrstuvwxyz0123456789AB"])));
+    }
+
+    #[test]
+    fn invalid_globs_are_rejected_at_config_load() {
+        assert!(crate::config::Config::parse("[defaults.checks]\nprotected = [\"[unclosed\"]\n").is_err());
+        assert!(crate::config::Config::parse("[defaults.checks]\nhold = [\"a/{b,c\"]\n").is_err());
+        let repo_over: toml::Table = "[checks]\nprotected = [\"[bad\"]\n".parse().unwrap();
+        assert!(crate::config::Config::parse("").unwrap().resolve(Some(&repo_over)).is_err());
+        assert!(crate::config::Config::parse("[defaults.checks]\nprotected = [\"secrets/**\"]\nhold = [\"db/*.sql\"]\n").is_ok());
     }
 }

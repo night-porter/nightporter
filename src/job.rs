@@ -13,6 +13,7 @@ use crate::{agent, prompts};
 use anyhow::{Context, Result, bail};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Files that configure or instruct the agent itself.
 const AGENT_FILES: &[&str] =
@@ -635,10 +636,17 @@ async fn inspect(
     if !git(wt, &["status", "--porcelain"]).await?.is_empty() {
         log(ctx, j.id, "agent left uncommitted changes; they are not pushed");
     }
-    let leaks = gitleaks(&diff.added_text(), job_dir).await;
+    let gitleaks_out = gitleaks(clone, &diff.added_text(), job_dir).await;
+    let leaks = match &gitleaks_out {
+        Gitleaks::Findings(s) => Some(s.as_str()),
+        Gitleaks::NotInstalled | Gitleaks::Error(_) => None,
+    };
     // The summary becomes a draft PR title/body for issue fixes: scan it like a reply.
     let reply_texts: Vec<&str> = outcome.replies.iter().map(|r| r.body.as_str()).chain([outcome.summary.as_str()]).collect();
-    let mut results = checks::run(&s.checks, &diff, leaks.as_deref(), &reply_texts);
+    let mut results = checks::run(&s.checks, &diff, leaks, &reply_texts);
+    if let Gitleaks::Error(detail) = gitleaks_out {
+        results.push(CheckResult { name: "gitleaks".into(), ok: false, blocking: true, detail });
+    }
     results.extend(j.meta.jira.as_ref().and_then(|r| checks::outside_paths(&diff, &r.paths)));
     if let Some(detail) = sign_error {
         results.push(CheckResult { name: "signing".into(), ok: false, blocking: false, detail });
@@ -660,8 +668,9 @@ async fn inspect(
                 _ => {}
             }
         }
-        if env_guarded(s) {
-            restore_env(wt, &job_dir.join("env-snapshot"))?;
+        let snap = job_dir.join("env-snapshot");
+        if env_guarded(s) && snap.exists() {
+            restore_env(wt, &snap)?;
         }
     }
     j.checks = results;
@@ -1265,35 +1274,77 @@ async fn changed_build_files(clone: &Path, url: &str, base: &str, base_ref: &str
         .collect()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Gitleaks {
+    NotInstalled,
+    Findings(String),
+    Error(String),
+}
+
 /// Runs against the user's clone (its own `.gitleaks.toml`, not one the agent could write).
 /// gitleaks over exactly the text the built-in check scans (added lines, merge resolutions,
 /// messages). `gitleaks git` on the range misses what a merge commit itself adds.
-async fn gitleaks(text: &str, job_dir: &Path) -> Option<String> {
+async fn gitleaks(clone: &Path, text: &str, job_dir: &Path) -> Gitleaks {
+    gitleaks_with_bin("gitleaks", clone, text, job_dir, Duration::from_secs(60)).await
+}
+
+async fn gitleaks_with_bin(bin: &str, clone: &Path, text: &str, job_dir: &Path, limit: Duration) -> Gitleaks {
     use tokio::io::AsyncWriteExt;
     let report = job_dir.join("gitleaks.json");
-    let mut child = tokio::process::Command::new("gitleaks")
+    let _ = std::fs::remove_file(&report);
+    let mut child = match tokio::process::Command::new(bin)
+        .current_dir(clone)
         .args(["stdin", "--no-banner", "--redact", "--exit-code", "0", "--report-format", "json", "--report-path"])
         .arg(&report)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .ok()?;
-    let mut stdin = child.stdin.take()?;
-    stdin.write_all(text.as_bytes()).await.ok()?;
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Gitleaks::NotInstalled,
+        Err(e) => return Gitleaks::Error(format!("gitleaks failed to start: {e}")),
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        return Gitleaks::Error("gitleaks stdin unavailable".into());
+    };
+    let write_res = tokio::time::timeout(limit, async {
+        stdin.write_all(text.as_bytes()).await?;
+        stdin.shutdown().await
+    })
+    .await;
     drop(stdin);
-    let out = child.wait_with_output().await.ok()?;
-    if !out.status.success() {
-        return None;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Gitleaks::Error(format!("gitleaks stdin error: {e}")),
+        Err(_) => return Gitleaks::Error(format!("gitleaks timed out after {}s", limit.as_secs())),
     }
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).ok()?).ok()?;
-    let findings: Vec<String> = v
-        .as_array()?
-        .iter()
-        .map(|f| format!("{} (line {} of the scanned changes)", f["RuleID"].as_str().unwrap_or("?"), f["StartLine"]))
-        .collect();
-    Some(findings.join("\n"))
+    let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Gitleaks::Error(format!("gitleaks wait failed: {e}")),
+        Err(_) => return Gitleaks::Error(format!("gitleaks timed out after {}s", limit.as_secs())),
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        let detail = if detail.is_empty() { format!("gitleaks exited with {}", out.status) } else { format!("gitleaks failed: {detail}") };
+        return Gitleaks::Error(detail);
+    }
+    let raw = match std::fs::read_to_string(&report) {
+        Ok(s) => s,
+        Err(e) => return Gitleaks::Error(format!("gitleaks did not write a readable report: {e}")),
+    };
+    let v: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => return Gitleaks::Error(format!("gitleaks produced invalid JSON: {e}")),
+    };
+    let Some(arr) = v.as_array() else {
+        return Gitleaks::Error("gitleaks report was not a JSON array".into());
+    };
+    let findings: Vec<String> =
+        arr.iter().map(|f| format!("{} (line {} of the scanned changes)", f["RuleID"].as_str().unwrap_or("?"), f["StartLine"])).collect();
+    Gitleaks::Findings(findings.join("\n"))
 }
 
 fn gate_prompt(step: &str, events: &[Event]) -> String {
@@ -1533,6 +1584,52 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.path().join("env.log")).unwrap(), "out\nerr\n");
         let e = sh(d.path(), d.path(), "echo first >&2; echo last words >&2; exit 4", &s).await.unwrap_err().to_string();
         assert!(e.starts_with("exit ") && e.ends_with(": last words"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gitleaks_fails_closed_and_uses_clone_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let clone = d.path().join("clone");
+        let job = d.path().join("job");
+        std::fs::create_dir_all(&clone).unwrap();
+        std::fs::create_dir_all(&job).unwrap();
+
+        // Missing binary -> NotInstalled.
+        assert_eq!(
+            gitleaks_with_bin("/nonexistent/gitleaks-bin", &clone, "hi", &job, Duration::from_secs(5)).await,
+            Gitleaks::NotInstalled
+        );
+
+        // Stale report is removed and non-zero exit fails closed instead of returning clean.
+        std::fs::write(job.join("gitleaks.json"), "[]").unwrap();
+        let bad = d.path().join("fake-gitleaks-bad");
+        std::fs::write(&bad, "#!/bin/sh\necho 'bad config' >&2\nexit 2\n").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let res = gitleaks_with_bin(bad.to_str().unwrap(), &clone, "hi", &job, Duration::from_secs(5)).await;
+        assert!(matches!(res, Gitleaks::Error(ref m) if m.contains("bad config")), "{res:?}");
+        assert!(!job.join("gitleaks.json").exists(), "stale report must be removed before running");
+
+        // Runs with clone as current_dir and parses findings.
+        let ok = d.path().join("fake-gitleaks-ok");
+        std::fs::write(
+            &ok,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--report-path\" ]; then out=\"$2\"; fi; shift; done\npwd > \"$out.cwd\"\necho '[{\"RuleID\":\"generic-secret\",\"StartLine\":7}]' > \"$out\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let res = gitleaks_with_bin(ok.to_str().unwrap(), &clone, "secret", &job, Duration::from_secs(5)).await;
+        assert_eq!(res, Gitleaks::Findings("generic-secret (line 7 of the scanned changes)".into()));
+        let cwd = std::fs::read_to_string(job.join("gitleaks.json.cwd")).unwrap();
+        assert_eq!(std::fs::canonicalize(cwd.trim()).unwrap(), std::fs::canonicalize(&clone).unwrap());
+
+        // Timeout fails closed.
+        let slow = d.path().join("fake-gitleaks-slow");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let res = gitleaks_with_bin(slow.to_str().unwrap(), &clone, "hi", &job, Duration::from_millis(100)).await;
+        assert!(matches!(res, Gitleaks::Error(ref m) if m.contains("timed out")), "{res:?}");
     }
 
     #[tokio::test]
