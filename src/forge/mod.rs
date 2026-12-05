@@ -525,6 +525,24 @@ pub fn pick(mut items: Vec<Listed>, p: &Pick) -> Vec<Listed> {
 /// Pages fetched when listing open issues or PRs (100 per page; 50 on Forgejo/Gitea).
 pub const LIST_PAGES: usize = 50;
 
+/// Mutable watch settings shared across concurrent forge calls via an internal `RwLock`.
+#[derive(Clone, Debug)]
+pub struct WatchConfig {
+    pub subscribed: std::collections::HashSet<String>,
+    pub labels: std::collections::HashMap<String, String>,
+    pub sweep_every: std::time::Duration,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            subscribed: std::collections::HashSet::new(),
+            labels: std::collections::HashMap::new(),
+            sweep_every: std::time::Duration::from_secs(600),
+        }
+    }
+}
+
 /// A forge client. Enum dispatch (three forges, no trait objects needed).
 pub enum Forge {
     GitHub(github::GitHub),
@@ -570,30 +588,22 @@ impl Forge {
     /// What to watch: subscribed repo paths, the maintainer label per repo with maintainer mode
     /// on, and how often to sweep your open PRs.
     pub fn watch(
-        &mut self,
+        &self,
         subscribed: std::collections::HashSet<String>,
         labels: std::collections::HashMap<String, String>,
         sweep_every: std::time::Duration,
     ) {
         let subscribed: std::collections::HashSet<String> = subscribed.into_iter().map(|s| s.to_ascii_lowercase()).collect();
-        match self {
-            Forge::GitHub(g) => {
-                g.subscribed = subscribed;
-                g.labels = labels.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
-                g.sweep_every = sweep_every;
+        let cfg = match self {
+            Forge::GitHub(_) | Forge::Forgejo(_) => {
+                WatchConfig { subscribed, labels: labels.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect(), sweep_every }
             }
-            Forge::Forgejo(g) => {
-                g.subscribed = subscribed;
-                g.labels = labels.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
-                g.sweep_every = sweep_every;
-            }
-            Forge::GitLab(g) => {
-                g.subscribed = subscribed;
-                // GitLab iterates `labels` to call `/projects/<path>`; keep original path casing.
-                g.labels = labels;
-                g.sweep_every = sweep_every;
-            }
-        }
+            // GitLab iterates `labels` to call `/projects/<path>`; keep original path casing.
+            Forge::GitLab(_) => WatchConfig { subscribed, labels, sweep_every },
+        };
+        each!(self, g => {
+            *g.watch.write().unwrap() = cfg;
+        });
     }
 
     /// Comments on `number` posted after `since` by the token's own user that are job commands,
@@ -652,7 +662,7 @@ impl Forge {
     }
 
     /// New events since the last poll. `cursor` is opaque, persisted by the caller.
-    pub async fn poll(&mut self, cursor: &mut Cursor) -> Result<Vec<Event>> {
+    pub async fn poll(&self, cursor: &mut Cursor) -> Result<Vec<Event>> {
         if cursor.since.is_none() {
             // First run: start from now. Never replay history (old comments, CI already red).
             cursor.since = Some(now_iso());

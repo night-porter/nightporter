@@ -46,10 +46,8 @@ pub struct Forgejo {
     /// The token's own user id; only it may issue `/nightporter approve|dismiss|retry|status`.
     pub me_id: u64,
     pub api: Api,
-    /// Maintainer label per subscribed repo (`owner/name`) with maintainer mode on.
-    pub labels: HashMap<String, String>,
-    pub subscribed: HashSet<String>,
-    pub sweep_every: std::time::Duration,
+    /// Watched repos, maintainer labels, and sweep interval (updated on config reload).
+    pub watch: std::sync::RwLock<super::WatchConfig>,
     team_cache: super::Ttl<String, Vec<String>>,
     perm_cache: super::Ttl<String, Role>,
 }
@@ -164,9 +162,7 @@ impl Forgejo {
             me: String::new(),
             me_id: 0,
             api,
-            labels: HashMap::new(),
-            subscribed: HashSet::new(),
-            sweep_every: std::time::Duration::from_secs(600),
+            watch: std::sync::RwLock::new(super::WatchConfig::default()),
             team_cache: super::Ttl::default(),
             perm_cache: super::Ttl::default(),
         }
@@ -202,7 +198,8 @@ impl Forgejo {
         ghlike::ack(&self.api, repo, comment).await
     }
 
-    pub async fn poll(&mut self, cur: &mut Cursor) -> Result<Vec<Event>> {
+    pub async fn poll(&self, cur: &mut Cursor) -> Result<Vec<Event>> {
+        let watch = self.watch.read().unwrap().clone();
         let since = cur.since.as_deref().map(super::overlap);
         let started = now_iso();
         let mut path = "/notifications?all=true&limit=50".to_string();
@@ -212,7 +209,7 @@ impl Forgejo {
         let mut out = Vec::new();
         let threads: Vec<Thread> = self.api.get_all(&path, 10).await?;
         let mut failed = false;
-        for t in threads.iter().filter(|t| self.subscribed.contains(&t.repository.full_name.to_ascii_lowercase())) {
+        for t in threads.iter().filter(|t| watch.subscribed.contains(&t.repository.full_name.to_ascii_lowercase())) {
             if let Err(e) = self.thread_events(t, since.as_deref(), &mut out).await {
                 tracing::warn!("{}: {e:#}", t.repository.full_name);
                 failed = true;
@@ -222,7 +219,7 @@ impl Forgejo {
             cur.since = Some(started);
         }
         let catch_up = super::catch_up_since(cur.last_sweep, cur.swept);
-        if cur.sweep_due(self.sweep_every) {
+        if cur.sweep_due(watch.sweep_every) {
             match self.sweep(cur, catch_up.as_deref()).await {
                 Ok(evs) => out.extend(evs),
                 Err(e) => tracing::warn!("sweep: {e:#}"),
@@ -302,11 +299,12 @@ impl Forgejo {
 
         // Maintainer label requests (on issues or others' PRs). A label comment's body is "1"
         // when the label was added, empty when removed.
-        if !mine && let Some(label) = self.labels.get(&r.to_ascii_lowercase()) {
+        let label = self.watch.read().unwrap().labels.get(&r.to_ascii_lowercase()).cloned();
+        if !mine && let Some(label) = label {
             let tl: Vec<TimelineItem> = self.api.get_all(&format!("/repos/{r}/issues/{number}/timeline?limit=50{since_q}"), 10).await?;
             for i in tl.into_iter().filter(|i| i.kind == "label" && i.body == "1" && after(&i.created_at)) {
                 let (Some(l), Some(u)) = (i.label, i.user) else { continue };
-                if l.name.eq_ignore_ascii_case(label) {
+                if l.name.eq_ignore_ascii_case(&label) {
                     let body = format!("(label `{label}` added)");
                     out.push(ev(
                         Trigger::Comment,
@@ -379,9 +377,12 @@ impl Forgejo {
     /// Slow sweep of my open PRs: conflicts and failing CI, keyed by head SHA (see GitHub).
     /// `catch_up`: also re-read comments and reviews since then (see GitHub's sweep).
     async fn sweep(&self, cur: &mut Cursor, catch_up: Option<&str>) -> Result<Vec<Event>> {
+        let subscribed = self.watch.read().unwrap().subscribed.clone();
         let mut out = Vec::new();
-        for (repo, n) in self.my_open().await?.into_iter().filter(|(r, _)| self.subscribed.contains(&r.path.to_ascii_lowercase())) {
+        let mut live = HashSet::new();
+        for (repo, n) in self.my_open().await?.into_iter().filter(|(r, _)| subscribed.contains(&r.path.to_ascii_lowercase())) {
             let key = format!("{}#{n}", repo.key());
+            live.insert(key.clone());
             let prev = cur.seen_status.get(&key).cloned().unwrap_or_default();
             let r = self.sweep_pr(&repo, n, &prev).await;
             cur.record(key, r, &mut out);
@@ -391,6 +392,7 @@ impl Forgejo {
                 tracing::warn!("catch up {repo}#{n}: {e:#}");
             }
         }
+        cur.seen_status.retain(|k, _| live.contains(k));
         cur.swept = true;
         Ok(out)
     }

@@ -115,6 +115,8 @@ struct Work {
     pr: Option<PrInfo>,
     issue: Option<IssueInfo>,
     step: &'static str,
+    /// Cross-process exclusive lock on the worktree while this job owns it.
+    _wt_lock: Option<std::fs::File>,
 }
 
 pub async fn run(ctx: &Ctx, id: i64) -> Result<()> {
@@ -215,6 +217,7 @@ async fn amend(ctx: &Ctx, j: &mut Job, s: &RepoSettings, events: &[Event]) -> Re
     j.meta.amend = false;
     let (clone, wt) = (PathBuf::from(&j.meta.clone), PathBuf::from(&j.worktree));
     let _clone_lock = ctx.lock_clone(&clone).await;
+    let wt_lock = crate::worktrees::try_lock(&wt)?.context("worktree is busy in another process; try again shortly")?;
     // A take-over could have repointed .git; only a worktree of this clone is trusted.
     anyhow::ensure!(git::gitfile_points_into(&clone, &wt).await, "the worktree's .git doesn't point into the clone; not amending");
     let guard = git::ConfigGuard::take(&wt);
@@ -246,6 +249,7 @@ async fn amend(ctx: &Ctx, j: &mut Job, s: &RepoSettings, events: &[Event]) -> Re
         pr: None,
         issue: None,
         step: "amend",
+        _wt_lock: Some(wt_lock),
     };
     let outcome = agent::Outcome {
         summary: j.summary.clone(),
@@ -275,7 +279,7 @@ async fn with_bot_threads(ctx: &Ctx, j: &Job, s: &RepoSettings, mut events: Vec<
     if j.target != Target::Pr || j.meta.verb.is_some() || s.trust.allow_bots.is_empty() {
         return Ok(events);
     }
-    let threads = match ctx.forge(&j.repo)?.lock().await.open_threads(&j.repo, j.number).await {
+    let threads = match ctx.forge(&j.repo)?.open_threads(&j.repo, j.number).await {
         Ok(t) => t,
         Err(e) => {
             log(ctx, j.id, &format!("could not read open review threads: {e:#}"));
@@ -312,10 +316,11 @@ async fn prepare(ctx: &Ctx, j: &mut Job, accounts: &[crate::config::Account], s:
     let verb = j.meta.verb;
     let clone = ctx.clone_for(&j.repo).with_context(|| format!("{} is not cloned under the code dir", j.repo))?;
     let forge = ctx.forge(&j.repo)?;
-    let me = forge.lock().await.me().to_string();
+    let me = forge.me().to_string();
     let repo_url = git::remote_url(&clone, &j.repo, accounts)?;
     let branch = j.meta.jira.as_ref().map_or_else(|| git::branch_name(j.target, j.number), crate::jira::JiraRef::branch);
     let wt = worktree_path(ctx, j);
+    let wt_lock = crate::worktrees::try_lock(&wt)?.context("worktree is busy in another process; try again shortly")?;
     j.worktree = wt.to_string_lossy().into();
     j.branch.clone_from(&branch);
     j.meta.clone = clone.to_string_lossy().into();
@@ -324,7 +329,7 @@ async fn prepare(ctx: &Ctx, j: &mut Job, accounts: &[crate::config::Account], s:
     let mut issue = None;
     let (pr, fetch_url, fetch_ref) = match j.target {
         Target::Pr => {
-            let pr = forge.lock().await.pr(&j.repo, j.number).await?;
+            let pr = forge.pr(&j.repo, j.number).await?;
             j.meta.title.clone_from(&pr.title);
             j.meta.pr_author.clone_from(&pr.author);
             if pr.state != PrState::Open {
@@ -357,7 +362,7 @@ async fn prepare(ctx: &Ctx, j: &mut Job, accounts: &[crate::config::Account], s:
                 }
                 None if j.target == Target::Jira => bail!("no Jira issue recorded for job {}", j.id),
                 None => {
-                    let i = forge.lock().await.issue(&j.repo, j.number).await?;
+                    let i = forge.issue(&j.repo, j.number).await?;
                     let theirs = !i.author.eq_ignore_ascii_case(&me);
                     (i, theirs)
                 }
@@ -403,20 +408,10 @@ async fn prepare(ctx: &Ctx, j: &mut Job, accounts: &[crate::config::Account], s:
     }
     let step = prompts::step_for(events, verb, j.target.is_issue());
     if step == "conflict" {
-        git(
-            &clone,
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--end-of-options",
-                &repo_url,
-                &format!("+refs/heads/{}:{}", j.meta.base, git::base_ref(&branch)),
-            ],
-        )
-        .await?;
+        let spec = format!("+refs/heads/{}:{}", j.meta.base, git::base_ref(&branch));
+        git(&clone, &["fetch", "--quiet", "--no-tags", "--end-of-options", &repo_url, &spec]).await?;
     }
-    Ok(Some(Work { clone, repo_url, branch, wt, gitfile, me, pr, issue, step }))
+    Ok(Some(Work { clone, repo_url, branch, wt, gitfile, me, pr, issue, step, _wt_lock: Some(wt_lock) }))
 }
 
 /// A Jira job's issue, and whether anyone else wrote any of it (then it's all untrusted).
@@ -685,7 +680,7 @@ async fn inspect(
     j.replies = outcome.replies;
     j.meta.review = None;
     if j.meta.verb == Some(Verb::Review) && j.target == Target::Pr && !j.replies.is_empty() {
-        let me = ctx.forge(&j.repo)?.lock().await.me().to_string();
+        let me = ctx.forge(&j.repo)?.me().to_string();
         let own = j.meta.pr_author.eq_ignore_ascii_case(&me);
         j.meta.review = review_verdict(outcome.verdict.as_deref(), &s.maintainer.review_verdicts, own);
         if let (Some(said), None) = (&outcome.verdict, j.meta.review)
@@ -768,7 +763,7 @@ pub async fn deliver(ctx: &Ctx, id: i64) -> Result<()> {
         return Ok(());
     }
 
-    let f = forge.lock().await;
+    let f = forge;
     // `merge`: the branch's rules are checked before anything is opened, so a PR that won't be
     // set to merge opens as a draft, as at `auto`.
     let gate = if level(&j) == Level::Merge && has_code { Some(merge_gate(&j, &f).await) } else { None };
@@ -1068,7 +1063,6 @@ pub async fn gc(ctx: &Ctx, all: bool) -> Result<()> {
         let closed = match (j.target, ctx.forge(&j.repo)) {
             (Target::Jira, _) | (_, Err(_)) => false,
             (t, Ok(f)) => {
-                let f = f.lock().await;
                 let pr_done = match pr_number(&j) {
                     Some(n) => f.pr(&j.repo, n).await.is_ok_and(|p| p.state != PrState::Open),
                     None => true,
@@ -1078,11 +1072,17 @@ pub async fn gc(ctx: &Ctx, all: bool) -> Result<()> {
         };
         if all || old || closed {
             let _clone_lock = if j.meta.clone.is_empty() { None } else { Some(ctx.lock_clone(Path::new(&j.meta.clone)).await) };
+            let Ok(Some(wt_lock)) = crate::worktrees::try_lock(&wt) else {
+                continue;
+            };
             if !wt.exists() || ctx.db(|d| d.pr_busy(&j.repo, j.target, j.number))? {
                 continue;
             }
             if let Err(e) = remove(&ctx.paths, &cfg, &j).await {
                 tracing::warn!("couldn't remove worktree {}: {e:#}", wt.display());
+            } else {
+                drop(wt_lock);
+                let _ = std::fs::remove_file(crate::worktrees::lock_path(&wt));
             }
         }
     }
@@ -1144,18 +1144,31 @@ impl Vars<'_> {
 
 /// Run a user-configured env command (from the user's own config, never from the repo).
 async fn sh(wt: &Path, job_dir: &Path, cmd: &str, s: &RepoSettings) -> Result<()> {
-    let child = tokio::process::Command::new("sh")
+    const MAX_ENV_LOG: usize = 1024 * 1024;
+    let mut child = tokio::process::Command::new("sh")
         .args(["-c", cmd])
         .current_dir(wt)
         .env_clear()
         .envs(agent::hook_env(job_dir))
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
-        .output();
-    let out = tokio::time::timeout(s.timeout, child).await.map_err(|_| anyhow::anyhow!("timed out"))??;
-    let _ = std::fs::write(job_dir.join("env.log"), [out.stdout.as_slice(), out.stderr.as_slice()].concat());
-    if !out.status.success() {
-        bail!("exit {}: {}", out.status, String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default());
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let stdout_pipe = child.stdout.take().context("env stdout unavailable")?;
+    let stderr_pipe = child.stderr.take().context("env stderr unavailable")?;
+    let run_io = async {
+        let (out_bytes, err_bytes, status) = tokio::try_join!(
+            agent::read_capped(stdout_pipe, MAX_ENV_LOG, true),
+            agent::read_capped(stderr_pipe, MAX_ENV_LOG, true),
+            child.wait()
+        )?;
+        Ok::<_, std::io::Error>((out_bytes, err_bytes, status))
+    };
+    let (out_bytes, err_bytes, status) = tokio::time::timeout(s.timeout, run_io).await.map_err(|_| anyhow::anyhow!("timed out"))??;
+    let _ = std::fs::write(job_dir.join("env.log"), [out_bytes.as_slice(), err_bytes.as_slice()].concat());
+    if !status.success() {
+        bail!("exit {status}: {}", String::from_utf8_lossy(&err_bytes).lines().last().unwrap_or_default());
     }
     Ok(())
 }

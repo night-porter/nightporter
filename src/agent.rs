@@ -427,16 +427,13 @@ async fn run_unguarded(kind: AgentKind, s: &RepoSettings, wt: &Path, job_dir: &P
     if let Some(pid) = child.id() {
         std::fs::write(job_dir.join(PID_FILE), pid.to_string())?;
     }
-    let res = tokio::time::timeout(s.timeout, child.wait_with_output()).await;
-    let out = match res {
-        Ok(r) => r?,
-        Err(_) => bail!("agent timed out after {}", crate::config::format_duration(s.timeout)),
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let (out_bytes, err_bytes, status) =
+        collect_output(&mut child, s.timeout, matches!(kind, AgentKind::OpenCode | AgentKind::Codex)).await?;
+    let stdout = String::from_utf8_lossy(&out_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&err_bytes).to_string();
     std::fs::write(job_dir.join("agent.out"), format!("{stdout}\n--- stderr ---\n{stderr}"))?;
-    if !out.status.success() {
-        bail!("agent exited with {}: {}", out.status, tail(&stderr, 400).trim());
+    if !status.success() {
+        bail!("agent exited with {status}: {}", tail(&stderr, 400).trim());
     }
     if kind == AgentKind::Codex {
         // The final message is in the file `-o` wrote; stdout is the progress stream.
@@ -444,6 +441,58 @@ async fn run_unguarded(kind: AgentKind, s: &RepoSettings, wt: &Path, job_dir: &P
         return parse_output(kind, &last);
     }
     parse_output(kind, &stdout)
+}
+
+const MAX_AGENT_STDOUT: usize = 8 * 1024 * 1024;
+const MAX_AGENT_STDERR: usize = 512 * 1024;
+
+async fn collect_output(
+    child: &mut tokio::process::Child,
+    limit: std::time::Duration,
+    keep_tail: bool,
+) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus)> {
+    let stdout_pipe = child.stdout.take().context("agent stdout unavailable")?;
+    let stderr_pipe = child.stderr.take().context("agent stderr unavailable")?;
+    let run_io = async {
+        tokio::try_join!(
+            read_capped(stdout_pipe, MAX_AGENT_STDOUT, keep_tail),
+            read_capped(stderr_pipe, MAX_AGENT_STDERR, true),
+            child.wait()
+        )
+    };
+    match tokio::time::timeout(limit, run_io).await {
+        Ok(r) => Ok(r?),
+        Err(_) => bail!("agent timed out after {}", crate::config::format_duration(limit)),
+    }
+}
+
+/// Read a child pipe into a bounded buffer while continuing to drain the pipe so the child never
+/// deadlocks on a full OS pipe buffer.
+pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, max_bytes: usize, keep_tail: bool) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if keep_tail {
+            out.extend_from_slice(&buf[..n]);
+            if out.len() > max_bytes.saturating_mul(2) {
+                let drop_n = out.len() - max_bytes;
+                out.drain(..drop_n);
+            }
+        } else if out.len() < max_bytes {
+            let take = n.min(max_bytes - out.len());
+            out.extend_from_slice(&buf[..take]);
+        }
+    }
+    if keep_tail && out.len() > max_bytes {
+        let drop_n = out.len() - max_bytes;
+        out.drain(..drop_n);
+    }
+    Ok(out)
 }
 
 const CODEX_LAST: &str = "codex-last-message.md";
@@ -809,5 +858,14 @@ mod tests {
         assert_eq!(o.cost_usd, Some(0.12));
         assert!(parse_output(AgentKind::OpenCode, "no block").is_err());
         assert!(parse_output(AgentKind::Claude, r#"{"result":"x","is_error":true}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_capped_bounds_head_and_tail() {
+        let data = b"0123456789abcdef".repeat(10);
+        let head = read_capped(&data[..], 12, false).await.unwrap();
+        assert_eq!(head, b"0123456789ab");
+        let tail = read_capped(&data[..], 12, true).await.unwrap();
+        assert_eq!(tail, b"456789abcdef");
     }
 }
