@@ -15,7 +15,7 @@ Files:
 | file | purpose |
 |---|---|
 | `~/.config/nightporter/config.toml` | global settings, accounts and `[defaults]` |
-| `~/.config/nightporter/repos/<forge>/<owner>/<repo>.toml` | per-repo overrides (any `[defaults]` key, plus `subscribed`) |
+| `~/.config/nightporter/repos/<forge>/<host>/<owner>/<repo>.toml` | per-repo overrides (any `[defaults]` key, plus `subscribed`) |
 | `~/.config/nightporter/packs.lock` | installed packs, pinned |
 | `~/.local/share/nightporter/` | state database, job files, worktrees, packs, daemon log |
 
@@ -23,10 +23,13 @@ Files:
 Other environment variables: `NIGHTPORTER_LOG` (log filter, e.g. `nightporter=debug`),
 `NIGHTPORTER_NO_NOTIFY` (no notifications at all) and `NO_COLOR` (no colours in the TUI).
 
-Repo files are keyed by forge, not host, so a gitlab.com repo and a self-hosted GitLab repo with
-the same `owner/repo` path share one file.
-The daemon reloads config files when they change. An invalid file is reported and the previous
-config stays active. Unknown keys are errors, so typos don't fail silently.
+Repo files are keyed by forge and host (`repos/<forge>/<host>/<owner>/<repo>.toml`), so a
+`gitlab.com` repo and a self-hosted GitLab repo with the same `owner/repo` path stay separate.
+For each forge's default host (`github.com`, `gitlab.com`, `codeberg.org`), an existing file at
+the older `repos/<forge>/<owner>/<repo>.toml` path is still read automatically as a fallback.
+The daemon reloads config files—including `[[accounts]]`—when they change. An invalid file is
+reported and the previous config stays active. Unknown keys and invalid glob patterns are errors,
+so typos don't fail silently.
 
 ## Global keys
 
@@ -43,7 +46,7 @@ config stays active. Unknown keys are errors, so typos don't fail silently.
 | `retention_days` | `30` | history kept in the state db |
 | `worktree_idle_days` | `14` | idle worktrees are removed after this; a merged or closed PR's or issue's worktree goes sooner |
 | `marketplaces` | `[]` | extra marketplace git URLs |
-| `handoff_agent` | `job` | which agent a handoff starts: `job` (the one that ran it), `claude`, `opencode`, `codex`, `gemini`, or a handoff-only agent: `pi`, `cursor`, `copilot`, `goose`, `qwen`, `droid`, `kiro` ([details](/herdr#choose-the-agent)) |
+| `handoff_agent` | `job` | which agent a handoff starts: `job` (the one that ran it), `claude`, `opencode`, `codex`, `gemini`, `agy`, or a handoff-only agent: `pi`, `cursor`, `copilot`, `goose`, `qwen`, `droid`, `kiro` ([details](/herdr#choose-the-agent)) |
 | `handoff` | `auto` | where `h` opens a job: `auto`, `herdr`, `rex`, `tmux`, `zellij`, `t3`, `terminal` or `print` ([details](/herdr#take-over-a-job)) |
 | `pr_commands` | `true` | act on `/nightporter approve`, `dismiss`, `retry` and `status` in your own comments on a PR or MR (see [From your phone](/daily-use#from-your-phone)). Only the token's own user, checked by user id |
 | `check_updates` | `true` | once a day, ask GitHub's public releases API for the latest version number; the TUI header and `nightporter status` then say when there's a new one. Anonymous: GitHub sees your IP and a `nightporter/<version>` user agent, nothing about you or your repos. Night Porter never updates itself |
@@ -57,7 +60,7 @@ config stays active. Unknown keys are errors, so typos don't fail silently.
 | key | default | description |
 |---|---|---|
 | `subscribed` | `false` | repo files only |
-| `agent` | `claude` | `claude` (Claude Code), `opencode`, `codex` or `gemini` (Gemini CLI 0.67+, experimental) |
+| `agent` | `claude` | `claude` (Claude Code), `opencode`, `codex`, `gemini` (Gemini CLI 0.67+, experimental) or `agy` (Antigravity CLI, experimental) |
 | `agent_args` | `[]` | extra CLI args. A list goes to whichever agent runs (`["--model", "opus"]`); a table sets them per agent (see [Models per agent](#models-per-agent)). Empty: each agent uses its own default model and settings |
 | `trigger_agent_args` | `{}` | `agent_args` for one kind of job, e.g. `ci_failure = ["--model", "haiku"]` (see [Models per kind of job](#models-per-kind-of-job)) |
 | `plan_first` | `[]` | kinds of job that write a plan and wait for you before changing any code, even at `auto`, e.g. `["fix"]` (see [Plan first](/daily-use#plan-first)) |
@@ -66,13 +69,13 @@ config stays active. Unknown keys are errors, so typos don't fail silently.
 | `levels` | `{}` | a level per kind of job on your own PRs, over `level`: `review_comment`, `review`, `comment`, `ci_failure`, `merge_conflict`. E.g. `levels = { ci_failure = "auto", review_comment = "auto", comment = "draft" }`. A job of several kinds gets the lowest. While a schedule window sets a `level`, that level is the default and the most any kind gets |
 | `triggers` | all | `review_comment`, `review`, `comment`, `ci_failure`, `merge_conflict` |
 | `debounce` | `2m` | quiet time before a batch of events becomes a job |
-| `max_concurrent` | unlimited | running jobs for this repo |
+| `max_concurrent` | `1` | running jobs for this repo |
 | `max_ci_attempts` | `3` | automatic CI-fix attempts before giving up (reset when CI goes green). Also the number of rounds per PR with a [review bot](/advanced#review-bots) (never reset) |
 | `ci_auto` | `false` | let CI-failure jobs run at `auto`; by default they stop at `draft`, because CI output is untrusted text. `levels.ci_failure = "auto"` opts in the same way |
 | `timeout` | `30m` | per agent run and per env command |
 | `max_budget_usd` | none | Claude Code only |
 | `max_monthly_usd` | none | most this repo's jobs may cost per calendar month (local time), in USD; then they wait for the next month. `nightporter run` still starts one |
-| `sandbox` | `true` | OS sandbox for the agent's shell commands. Claude Code: Seatbelt on macOS; needs `bubblewrap` and `socat` on Linux; fails closed. Codex: its own sandbox (`--sandbox workspace-write`, network off; `danger-full-access` when `false`). Gemini CLI: its tool sandbox (Seatbelt on macOS, bubblewrap on Linux; network off). Set `false` for repos whose tests need Docker/DDEV sockets. OpenCode has no sandbox. |
+| `sandbox` | `true` | OS sandbox for the agent's shell commands. Claude Code: Seatbelt on macOS; needs `bubblewrap` and `socat` on Linux; fails closed. Codex: its own sandbox (`--sandbox workspace-write`, network off; `danger-full-access` when `false`). Gemini CLI: its tool sandbox (Seatbelt on macOS, bubblewrap on Linux; network off). Antigravity CLI (`agy`): passes `--sandbox`. Set `false` for repos whose tests need Docker/DDEV sockets. OpenCode has no sandbox. |
 | `sandbox_domains` | `[]` | domains sandboxed commands may reach (Claude Code only; Codex and Gemini CLI jobs have no network) |
 | `sandbox_read_allow` | `[]` | extra folders in your home folder that sandboxed commands may read, e.g. `["~/.config/mytool"]`; `["~/"]` lifts the home-folder restriction. The worktree and common toolchain folders (`~/.cargo`, `~/.rustup`, `~/.npm`, `~/.nvm`, `~/go`, `~/.composer`, `~/.cache`, …) are always readable. Claude Code only: Gemini CLI's sandbox reads the worktree, its git dir and the folders on your `PATH`. |
 | `prompt` | none | your own extra instructions file (relative to the config dir) |
@@ -106,7 +109,7 @@ All of these, with levels per kind of job and the token scopes each feature need
   raise them.
 - The secrets, personal-data (card numbers and IBANs in replies; holds for approval), protected-path, history and Night Porter-file checks always run. Protected paths
   include CI configs, CODEOWNERS, `.env*` (`checks.allow_env_variants = true` frees `.env.*` for one repo; `.env` stays), keys, and the agent instruction files `CLAUDE.md`,
-  `AGENTS.md`, `GEMINI.md`, `.claude/`, `.opencode/`, `.codex/`, `.gemini/`, `.cursor/`.
+  `AGENTS.md`, `GEMINI.md`, `.claude/`, `.opencode/`, `.codex/`, `.gemini/`, `.agent/`, `.agents/`, `.antigravity/`, `.cursor/`.
 - Night Porter never merges by default, never force-pushes someone else's work and never closes. At `level = "merge"` it only turns on the forge's own auto-merge, and only where the branch's rules require green checks and an approval of the latest push ([Merge](/autonomy#merge)). It approves a PR only when you opt in with `review_verdicts` and approve that review job yourself.
 
 ## Notification targets
@@ -156,7 +159,7 @@ Webhook URLs are never logged. `nightporter notify test [name]` sends a sample e
 A repo that should only ever suggest:
 
 ```toml
-# repos/github/acme/payments.toml
+# repos/github/github.com/acme/payments.toml
 subscribed = true
 level = "suggest"
 [checks]
@@ -166,7 +169,7 @@ protected = ["migrations/**", "src/billing/**"]
 A Drupal module on drupalcode.org with DDEV and maintainer mode:
 
 ```toml
-# repos/gitlab/project/token.toml
+# repos/gitlab/git.drupalcode.org/project/token.toml
 subscribed = true
 allow_commands = ["ddev phpunit", "ddev exec phpcs"]
 [maintainer]
@@ -191,7 +194,7 @@ claude = ["--model", "opus"]
 codex = ["-m", "gpt-5"]
 opencode = ["--model", "anthropic/claude-sonnet-5-5"]
 
-# repos/gitlab/project/token.toml: only Claude changes here, Codex keeps the default above
+# repos/gitlab/git.drupalcode.org/project/token.toml: only Claude changes here, Codex keeps the default above
 [agent_args]
 claude = ["--model", "sonnet"]
 ```

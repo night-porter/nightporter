@@ -229,6 +229,26 @@ change them. Gemini CLI reports no cost, so `max_budget_usd` doesn't apply. Inst
 environment, or a Gemini Code Assist Standard/Enterprise login (Google moved consumer accounts to
 Antigravity in June 2026).
 
+### Antigravity CLI (`agy`)
+
+::: warning Experimental
+Antigravity CLI support is new in 0.9. Its headless streaming flags have been checked against a live
+`agy` CLI, while full end-to-end PR job isolation is still experimental. Start on a repo at `draft`
+or `suggest` and [report](/reporting-issues) what you see.
+:::
+
+With `agent = "agy"`, Night Porter runs `agy` in headless `stream-json` mode (`--input-format
+stream-json --output-format stream-json --disable-slash-commands`, `--print-timeout`, and
+`--sandbox` when `sandbox = true`), feeding the prompt over stdin so it never appears in `ps`. It
+also passes a session-only `--settings` file that denies web/browser/MCP and destructive shell
+commands (and denies write/command tools during read-only steps).
+
+Because `agy` can still load workspace or user plugins and MCP config that Night Porter cannot
+strictly disable, untrusted PR reviews with `agy` require run approval before the agent starts
+(same as Codex and OpenCode). `allow_commands`, `sandbox_domains`, `sandbox_read_allow` and
+`max_budget_usd` don't apply. You can also take over any job in Antigravity CLI interactively with
+`handoff_agent = "agy"` (`agy -i`).
+
 Cursor CLI and Amp aren't supported: neither can run a job with only Night Porter's settings
 (both load sandbox, hook or permission files from the repo, which override yours) and a sandbox
 that fails closed. See the [threat model](/threat-model#agent-sandboxes).

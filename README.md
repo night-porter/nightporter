@@ -11,7 +11,7 @@
 
 Night Porter is like an IRC bouncer for your pull requests. It watches GitHub, GitLab and Forgejo/Gitea
 (Codeberg) for review comments, failing CI and merge conflicts on your PRs and MRs, then runs a coding agent
-(Claude Code, OpenCode, Codex, or Gemini CLI as an experimental option) on your local clone to deal with them, within the rules you set.
+(Claude Code, OpenCode, Codex, or Gemini CLI / Antigravity CLI as experimental options) on your local clone to deal with them, within the rules you set.
 
 Most agent tools are cockpits: you start the agent and watch it. Night Porter is the night
 shift. It starts work **by itself** when something happens on your PRs, and it's built to be safe
@@ -47,7 +47,7 @@ Night Porter **never** merges by default, never force-pushes someone else's work
 
 - GitHub (github.com), GitLab (gitlab.com and self-hosted, for example `git.drupalcode.org`) and
   Forgejo/Gitea (codeberg.org, gitea.com and self-hosted)
-- Claude Code, OpenCode, Codex and Gemini CLI (experimental: not yet tested against a real Gemini CLI)
+- Claude Code, OpenCode, Codex, and Gemini CLI / Antigravity CLI (`agy`) (both experimental)
 - Trust rules by role, user, team or bot, plus an inbox for anyone not yet trusted
 - Per-repo settings for triggers, autonomy, agent (and a model per agent), schedule, reply style
   and environment
@@ -92,7 +92,7 @@ watch agents; Night Porter is what runs while you're not there. They fit togethe
   or a new terminal window (`handoff` in the config picks; `auto` uses the one you're in),
   starts your agent, and briefs it: what was asked, what it changed, which checks need you,
   and what is drafted but not posted. You continue from there, interactively, in the same agent
-  or another one (`handoff_agent`: pi, Cursor, Copilot, Goose, Qwen Code, Droid, Kiro). With none of
+  or another one (`handoff_agent`: `agy`, pi, Cursor, Copilot, Goose, Qwen Code, Droid, Kiro). With none of
   them around, it prints the command to run.
 - **The queue inside herdr.** Install the plugin and open Night Porter as a herdr popup:
 
@@ -129,13 +129,13 @@ nightporter stop       # turn the background daemon off (nightporter start turns
 ```
 
 Requirements: `git`, plus `gh` (GitHub) and/or `glab` (GitLab) and/or a Forgejo/Gitea access token
-(or a `tea` login), plus `claude`, `opencode`, `codex` and/or `gemini` (experimental).
+(or a `tea` login), plus `claude`, `opencode`, `codex`, `gemini` (experimental) and/or `agy` (experimental).
 `gitleaks` is optional but recommended. herdr, Rex, tmux or Zellij is optional, for taking over jobs interactively.
 
 ## Configuration
 
 Config lives in `~/.config/nightporter/`: `config.toml` for defaults, and
-`repos/<forge>/<owner>/<repo>.toml` for per-repo overrides. Runtime state lives in
+`repos/<forge>/<host>/<owner>/<repo>.toml` for per-repo overrides. Runtime state lives in
 `~/.local/share/nightporter/`.
 
 ```toml
