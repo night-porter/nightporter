@@ -169,10 +169,10 @@ async fn world_with(repo_toml: &str, extra: Vec<(&'static str, &'static str, Str
     let cfg = Config::load(&paths).unwrap();
     let clones = crate::repos::scan(&code, 3, &cfg.accounts);
     assert!(clones.contains_key(&repo));
-    let mut ctx = daemon::test_ctx(paths, cfg, clones);
+    let ctx = daemon::test_ctx(paths, cfg, clones);
     let mut gh = Forge::GitHub(GitHub::new("github.com", Api::new(&url, "t".to_string().into(), false).unwrap()));
     gh.login().await.unwrap();
-    ctx.forges.insert((ForgeKind::GitHub, "github.com".into()), tokio::sync::Mutex::new(gh));
+    ctx.set_forge((ForgeKind::GitHub, "github.com".into()), Arc::new(gh));
     // SAFETY: tests set these once; the stub path is the same for every test.
     unsafe {
         std::env::set_var("NIGHTPORTER_AGENT_BIN", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stub-agent.sh"));
@@ -542,8 +542,8 @@ async fn gitlab_poll_reply_and_resolve() {
         ("PUT", "/projects/grp%2Fproj/merge_requests/3/discussions/d1", "{}".into()),
     ])
     .await;
-    let mut gl = GitLab::new("git.example.org", Api::new(&url, "t".to_string().into(), true).unwrap());
-    gl.subscribed.insert("grp/proj".into());
+    let gl = GitLab::new("git.example.org", Api::new(&url, "t".to_string().into(), true).unwrap());
+    gl.watch.write().unwrap().subscribed.insert("grp/proj".into());
     let mut f = Forge::GitLab(gl);
     f.login().await.unwrap();
     // First poll only records a baseline.
@@ -645,9 +645,9 @@ fn forgejo_routes() -> Vec<(&'static str, &'static str, String)> {
 async fn forgejo_poll_sweep_reply_and_resolve() {
     use crate::forge::{Role, Target, Trigger, Verb, forgejo::Forgejo};
     let (url, log) = mock(forgejo_routes()).await;
-    let mut fj = Forgejo::new("codeberg.org", Api::new(&url, "t".to_string().into(), false).unwrap());
-    fj.subscribed.insert("o/r".into());
-    fj.labels.insert("o/r".into(), "nightporter".into());
+    let fj = Forgejo::new("codeberg.org", Api::new(&url, "t".to_string().into(), false).unwrap());
+    fj.watch.write().unwrap().subscribed.insert("o/r".into());
+    fj.watch.write().unwrap().labels.insert("o/r".into(), "nightporter".into());
     let mut f = Forge::Forgejo(fj);
     f.login().await.unwrap();
     assert_eq!(f.me(), "me");
@@ -712,7 +712,7 @@ async fn untrusted_head_needs_run_approval_bound_to_sha() {
     let (url, _log) = mock(vec![("GET", "/user", r#"{"login":"me"}"#.into()), ("GET", "/repos/o/r/pulls/1", stranger_pr)]).await;
     let mut gh = Forge::GitHub(GitHub::new("github.com", Api::new(&url, "t".to_string().into(), false).unwrap()));
     gh.login().await.unwrap();
-    *ctx.forges[&(ForgeKind::GitHub, "github.com".to_string())].lock().await = gh;
+    ctx.set_forge((ForgeKind::GitHub, "github.com".to_string()), Arc::new(gh));
 
     let e = Event {
         id: "req".into(),
@@ -787,7 +787,7 @@ async fn review_request_world(maintainer: &str) -> World {
     .await;
     let mut gh = Forge::GitHub(GitHub::new("github.com", Api::new(&url, "t".to_string().into(), false).unwrap()));
     gh.login().await.unwrap();
-    *w.ctx.forges[&(ForgeKind::GitHub, "github.com".to_string())].lock().await = gh;
+    w.ctx.set_forge((ForgeKind::GitHub, "github.com".to_string()), Arc::new(gh));
     w.log = log;
     w
 }
@@ -861,9 +861,9 @@ async fn missed_notifications_are_caught_up_by_the_sweep_and_rescan() {
     let ctx = &w.ctx;
     let key = (ForgeKind::GitHub, "github.com".to_string());
     // Rescan (no sweep needed): alice's review comment from 2026-11-05.
-    let evs = ctx.forges[&key].lock().await.rescan(&w.repo, "2026-11-01T00:00:00Z").await.unwrap();
+    let evs = ctx.forge_by_key(&key).unwrap().rescan(&w.repo, "2026-11-01T00:00:00Z").await.unwrap();
     assert!(evs.iter().any(|e| e.id == "gh-github.com-rc-5"), "{:?}", evs.iter().map(|e| &e.id).collect::<Vec<_>>());
-    assert!(ctx.forges[&key].lock().await.rescan(&w.repo, "2026-11-06T00:00:00Z").await.unwrap().is_empty(), "nothing newer");
+    assert!(ctx.forge_by_key(&key).unwrap().rescan(&w.repo, "2026-11-06T00:00:00Z").await.unwrap().is_empty(), "nothing newer");
 
     // The poll sees no notification; the sweep (last run before the comment) catches it up.
     let last = "2026-11-05T09:00:00Z".parse::<jiff::Timestamp>().unwrap().as_second();

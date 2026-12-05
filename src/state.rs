@@ -794,10 +794,17 @@ impl Db {
     }
 
     /// Every `kv` entry whose key starts with `prefix`: rest of key -> value.
+    /// Uses an indexed range scan (`k >= prefix AND k < upper`) on the `kv` primary key.
     pub fn prefixed(&self, prefix: &str) -> Result<HashMap<String, String>> {
-        let mut st = self.0.prepare("SELECT k, v FROM kv WHERE k LIKE ?1")?;
-        let rows: Vec<(String, String)> =
-            st.query_map([format!("{prefix}%")], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let rows: Vec<(String, String)> = if let Some(upper) = prefix_upper_bound(prefix) {
+            let mut st = self.0.prepare("SELECT k, v FROM kv WHERE k >= ?1 AND k < ?2")?;
+            let x: Result<Vec<_>, _> = st.query_map(params![prefix, upper], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+            x?
+        } else {
+            let mut st = self.0.prepare("SELECT k, v FROM kv WHERE k >= ?1")?;
+            let x: Result<Vec<_>, _> = st.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+            x?
+        };
         Ok(rows.into_iter().filter_map(|(k, v)| Some((k.strip_prefix(prefix)?.to_string(), v))).collect())
     }
 
@@ -819,7 +826,7 @@ impl Db {
 
     /// Every job's current stage: job id -> (stage, started at).
     pub fn stages(&self) -> Result<std::collections::HashMap<i64, (String, i64)>> {
-        let mut st = self.0.prepare("SELECT substr(k, 7), v FROM kv WHERE k LIKE 'stage:%'")?;
+        let mut st = self.0.prepare("SELECT substr(k, 7), v FROM kv WHERE k >= 'stage:' AND k < 'stage;'")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = std::collections::HashMap::new();
         for (id, v) in rows.flatten() {
@@ -875,11 +882,29 @@ impl Db {
         self.0.execute("DELETE FROM events WHERE seen_at < ?1 AND disposition IN ('taken','dropped','inbox')", [cutoff])?;
         let active = JobStatus::sql(JobStatus::is_active);
         self.0.execute(
-            &format!("DELETE FROM kv WHERE k LIKE 'stage:%' AND CAST(substr(k, 7) AS INTEGER) NOT IN (SELECT id FROM jobs WHERE status IN ({active}))"),
+            &format!(
+                "DELETE FROM kv WHERE k >= 'stage:' AND k < 'stage;' AND CAST(substr(k, 7) AS INTEGER) NOT IN (SELECT id FROM jobs WHERE status IN ({active}))"
+            ),
             [],
         )?;
         Ok(())
     }
+}
+
+/// Exclusive UTF-8 lexicographical upper bound for all keys starting with `prefix`.
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        let mut next = u32::from(c) + 1;
+        if (0xD800..=0xDFFF).contains(&next) {
+            next = 0xE000;
+        }
+        if let Some(nc) = char::from_u32(next) {
+            chars.push(nc);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
 }
 
 const JOB_SELECT: &str = "SELECT id, repo, target, number, mode, level, status, attempt, created_at, updated_at,
@@ -1099,5 +1124,18 @@ pub(crate) mod tests {
         db.set_status(id, JobStatus::Approved).unwrap();
         assert!(db.update_waiting(&stale).is_err());
         assert_eq!(db.job(id).unwrap().unwrap().summary, "");
+    }
+
+    #[test]
+    fn prefixed_range_scan_respects_exact_boundaries() {
+        let db = Db::memory().unwrap();
+        db.set("retry9", "no").unwrap();
+        db.set("retry:a", "1").unwrap();
+        db.set("retry:b", "2").unwrap();
+        db.set("retry;", "no").unwrap();
+        let got = db.prefixed("retry:").unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got.get("a").map(String::as_str), Some("1"));
+        assert_eq!(got.get("b").map(String::as_str), Some("2"));
     }
 }

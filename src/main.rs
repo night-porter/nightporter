@@ -533,10 +533,9 @@ async fn cmd_rescan(paths: &Paths, repo: &str, since: &str, out: &mut dyn Write)
     let secs = i64::try_from(config::parse_duration(since)?.as_secs())?;
     let from = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(secs)).strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     let ctx = daemon::offline_ctx(paths, config::Config::load(paths)?).await?;
-    let forge = ctx.forge(&r)?.lock().await;
+    let forge = ctx.forge(&r)?;
     let (me, me_id) = (forge.me().to_string(), forge.me_id());
     let events = forge.rescan(&r, &from).await?;
-    drop(forge);
     let cfg = ctx.cfg();
     let mut new = 0;
     for e in &events {
@@ -593,7 +592,7 @@ async fn cmd_ship(paths: &Paths, base: Option<String>, title: Option<String>, re
     let s = cfg.settings_for(paths, &repo)?;
     let body = prompts::sign(&commits, s.reply.attribution(), s.agent);
     let ctx = daemon::offline_ctx(paths, cfg).await?;
-    let pr = ctx.forge(&repo)?.lock().await.open_pr(&repo, &branch, &base, &title, &body, !ready).await?;
+    let pr = ctx.forge(&repo)?.open_pr(&repo, &branch, &base, &title, &body, !ready).await?;
     writeln!(out, "opened {}{pr}", if ready { "" } else { "draft " })?;
     if !s.subscribed {
         actions::set_subscribed(paths, &repo, true)?;

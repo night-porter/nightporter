@@ -26,14 +26,13 @@ pub async fn run(ctx: &Ctx, repo: &RepoId, target: Target, verb: Verb, mut pick:
     if !dry_run && !s.maintainer.enabled {
         bail!("maintainer mode is off for {repo}: set enabled = true under [maintainer] in its repo file");
     }
-    let forge = ctx.forge(repo)?.lock().await;
+    let forge = ctx.forge(repo)?;
     let me = forge.me().to_string();
     if target == Target::Pr {
         // Your own PRs are already watched as PRs; a maintainer job on them would double up.
         pick.skip_author = Some(me.clone());
     }
     let items = forge.open_items(repo, target).await?;
-    drop(forge);
     resolve_milestone(&mut pick, &items)?;
     let picked = crate::forge::pick(items, &pick);
     let queued = if dry_run { 0 } else { queue(ctx, repo, target, verb, &me, &picked, "`nightporter sweep`")? };
@@ -123,7 +122,7 @@ fn settle(open: bool, job: Option<&crate::state::Job>, pending: bool) -> Claim {
 }
 
 async fn pickup_repo(ctx: &Ctx, repo: &RepoId, s: &crate::config::RepoSettings, p: &crate::config::Pickup) -> Result<()> {
-    let forge = ctx.forge(repo)?.lock().await;
+    let forge = ctx.forge(repo)?;
     let me = forge.me().to_string();
     let items = forge.open_items(repo, Target::Issue).await?;
     let claim_key = |n: u64| format!("claim:{}#{n}", repo.key());
@@ -360,7 +359,7 @@ async fn follow_pr(
     claim: &mut JiraClaim,
 ) -> Result<bool> {
     let n = url.rsplit('/').next().and_then(|n| n.parse().ok()).with_context(|| format!("no PR number in {url}"))?;
-    let pr = ctx.forge(repo)?.lock().await.pr(repo, n).await?;
+    let pr = ctx.forge(repo)?.pr(repo, n).await?;
     if pr.state != crate::forge::PrState::Open {
         claim.released = true;
         tracing::info!("{repo}: {} let go: its PR is {}", issue.key, crate::state::enum_str(&pr.state));
@@ -454,7 +453,7 @@ async fn claim_jira(
     let (site2, limit) = (site.clone(), 500);
     let found = acli.call(move |a| a.search(&site2, &jql, limit)).await?;
     let me = match ctx.forge(repo) {
-        Ok(f) => f.lock().await.me().to_string(),
+        Ok(f) => f.me().to_string(),
         Err(_) => String::new(),
     };
     for issue in found.into_iter().filter(|i| !i.done) {
@@ -620,7 +619,7 @@ async fn watch_new_repo(ctx: &Ctx, repo: &RepoId, s: &crate::config::RepoSetting
             ctx.db(|d| d.set(&since_key, &jiff::Timestamp::now().to_string()))?;
             continue;
         };
-        let forge = ctx.forge(repo)?.lock().await;
+        let forge = ctx.forge(repo)?;
         let me = forge.me().to_string();
         let pick = Pick { created_after: Some(since), skip_author: Some(me.clone()), ..Pick::default() };
         let mut items = Vec::new();
@@ -629,7 +628,6 @@ async fn watch_new_repo(ctx: &Ctx, repo: &RepoId, s: &crate::config::RepoSetting
                 items.push(i);
             }
         }
-        drop(forge);
         queued += queue(ctx, repo, target, verb, &me, &items, name)?;
     }
     Ok(queued)
@@ -661,10 +659,9 @@ pub async fn watch_prs(ctx: &Ctx, cfg: &crate::config::Config, key: &(crate::for
         if last.is_some_and(|t| crate::state::now() - t < every) {
             continue;
         }
-        let forge = ctx.forge(&repo)?.lock().await;
+        let forge = ctx.forge(&repo)?;
         let me = forge.me().to_string();
         let items = forge.open_items(&repo, Target::Pr).await?;
-        drop(forge);
         // The first look at a repo fills the inbox with its backlog quietly; later ones notify.
         let n = inbox_new(ctx, &repo, &me, &items, last.is_some())?;
         ctx.db(|d| d.set(&kv, &crate::state::now().to_string()))?;

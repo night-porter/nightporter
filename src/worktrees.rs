@@ -76,16 +76,43 @@ pub async fn list(db: &Db) -> Result<Vec<Wt>> {
     Ok(out)
 }
 
+/// Lock file sibling next to a worktree directory (outside the worktree so git never sees it).
+pub fn lock_path(wt: &Path) -> PathBuf {
+    let mut os = wt.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Try to take a cross-process exclusive lock on a worktree. Returns `Ok(None)` if another job or
+/// process holds it right now.
+pub fn try_lock(wt: &Path) -> Result<Option<std::fs::File>> {
+    let path = lock_path(wt);
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 /// Remove the worktree of job `id` (it stays restorable for a week). Returns a message.
 pub async fn remove(paths: &Paths, cfg: &Config, db: &Db, id: i64) -> Result<String> {
     let j = db.job(id)?.with_context(|| format!("no job {id}"))?;
     if j.worktree.is_empty() || !Path::new(&j.worktree).is_dir() {
         bail!("job {id} has no worktree left");
     }
+    let wt = Path::new(&j.worktree);
+    let wt_lock =
+        try_lock(wt)?.with_context(|| format!("a job on {} is using its worktree right now; try again once it finishes", j.place()))?;
     if db.pr_busy(&j.repo, j.target, j.number)? {
         bail!("a job on {} is queued, running or waiting for you: finish or dismiss it first", j.place());
     }
     let kept = crate::job::remove(paths, cfg, &j).await?;
+    drop(wt_lock);
+    let _ = std::fs::remove_file(lock_path(wt));
     Ok(match kept {
         Some(_) => format!("removed {} (u or `nightporter worktrees restore {id}` brings it back for 7 days)", j.worktree),
         None => format!("removed {} (its .git had been changed, so nothing could be kept)", j.worktree),
@@ -96,6 +123,9 @@ pub async fn remove(paths: &Paths, cfg: &Config, db: &Db, id: i64) -> Result<Str
 /// worktree exists again, it goes to the trash first, so this is a swap you can undo.
 pub async fn restore(db: &Db, id: i64, which: Option<&str>) -> Result<String> {
     let j = db.job(id)?.with_context(|| format!("no job {id}"))?;
+    let wt = Path::new(&j.worktree);
+    let _wt_lock =
+        try_lock(wt)?.with_context(|| format!("a job on {} is using its worktree right now; try again once it finishes", j.place()))?;
     if db.pr_busy(&j.repo, j.target, j.number)? {
         bail!("a job on {} is queued or running: it would reset the worktree", j.place());
     }
@@ -107,7 +137,6 @@ pub async fn restore(db: &Db, id: i64, which: Option<&str>) -> Result<String> {
         .filter(|(r, s, _)| *s == slug && which.is_none_or(|w| w == r))
         .max_by_key(|t| t.2)
         .with_context(|| format!("nothing kept to restore for job {id}"))?;
-    let wt = Path::new(&j.worktree);
     let mut swapped = false;
     if wt.exists() {
         // Keep what's there now, then make room. Env cleanup isn't run: it's the same place.
@@ -213,5 +242,13 @@ mod tests {
         assert!(msg.contains("swaps back"), "{msg}");
         assert_eq!(std::fs::read_to_string(wt.join("handoff.txt")).unwrap(), "mine\n");
         assert_eq!(list(&db).await.unwrap().len(), 3, "the version swapped out is kept");
+
+        // Holding the cross-process worktree lock blocks concurrent remove and restore.
+        let lock = try_lock(&wt).unwrap().expect("free lock");
+        assert!(try_lock(&wt).unwrap().is_none(), "second lock must not succeed");
+        let err = restore(&db, id, None).await.unwrap_err().to_string();
+        assert!(err.contains("using its worktree"), "{err}");
+        drop(lock);
+        assert!(try_lock(&wt).unwrap().is_some(), "lock released on drop");
     }
 }

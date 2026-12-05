@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 pub struct GitLab {
@@ -17,10 +17,8 @@ pub struct GitLab {
     /// The token user's numeric id: commands on MRs are only taken from this id.
     pub me_id: u64,
     pub api: Api,
-    /// Maintainer label per subscribed repo (`group/name`) with maintainer mode on.
-    pub labels: HashMap<String, String>,
-    pub subscribed: HashSet<String>,
-    pub sweep_every: std::time::Duration,
+    /// Watched repos, maintainer labels, and sweep interval (updated on config reload).
+    pub watch: std::sync::RwLock<super::WatchConfig>,
     roles: super::Ttl<(String, u64), Role>,
     groups: super::Ttl<String, Vec<String>>,
 }
@@ -142,9 +140,7 @@ impl GitLab {
             me: String::new(),
             me_id: 0,
             api,
-            labels: HashMap::new(),
-            subscribed: HashSet::new(),
-            sweep_every: std::time::Duration::from_secs(600),
+            watch: std::sync::RwLock::new(super::WatchConfig::default()),
             roles: super::Ttl::default(),
             groups: super::Ttl::default(),
         }
@@ -177,7 +173,8 @@ impl GitLab {
         Ok(out)
     }
 
-    pub async fn poll(&mut self, cur: &mut Cursor) -> Result<Vec<Event>> {
+    pub async fn poll(&self, cur: &mut Cursor) -> Result<Vec<Event>> {
+        let watch = self.watch.read().unwrap().clone();
         // Overlapping window (late indexing, clock drift); repeats are de-duplicated downstream.
         let since = cur.since.as_deref().map(super::overlap);
         let started = now_iso();
@@ -190,7 +187,7 @@ impl GitLab {
         let mrs: Vec<Mr> = self.api.get_all(&format!("/merge_requests?scope=created_by_me&state=opened&per_page=100{upd}"), 10).await?;
         for mr in &mrs {
             let repo = self.repo(&mr.references.full);
-            if !self.subscribed.contains(&repo.path.to_ascii_lowercase()) {
+            if !watch.subscribed.contains(&repo.path.to_ascii_lowercase()) {
                 continue;
             }
             if let Err(e) = self.mr_notes(&repo, mr.project_id, mr.iid, true, &after, &mut out).await {
@@ -200,7 +197,7 @@ impl GitLab {
         }
 
         // 2. Maintainer mode: commands and labels on others' issues/MRs in subscribed projects.
-        for (path, label) in self.labels.clone() {
+        for (path, label) in watch.labels {
             let p = enc(&path);
             let scan = async {
                 let issues: Vec<Issue> = self.api.get_all(&format!("/projects/{p}/issues?state=opened&per_page=100{upd}"), 5).await?;
@@ -224,16 +221,20 @@ impl GitLab {
             cur.since = Some(started);
         }
 
-        if cur.sweep_due(self.sweep_every) {
+        if cur.sweep_due(watch.sweep_every) {
             // All open MRs, not just the ones updated since the last poll: CI can go red without
             // the MR itself changing.
             match self.api.get_all::<Mr>("/merge_requests?scope=created_by_me&state=opened&per_page=100", 10).await {
                 Ok(open) => {
-                    for mr in open.iter().filter(|m| self.subscribed.contains(&self.repo(&m.references.full).path.to_ascii_lowercase())) {
+                    let mut live = HashSet::new();
+                    for mr in open.iter().filter(|m| watch.subscribed.contains(&self.repo(&m.references.full).path.to_ascii_lowercase())) {
                         let repo = self.repo(&mr.references.full);
+                        let key = format!("{}#{}", repo.key(), mr.iid);
+                        live.insert(key.clone());
                         let r = self.sweep_one(&repo, mr.project_id, mr.iid).await;
-                        cur.record(format!("{}#{}", repo.key(), mr.iid), r, &mut out);
+                        cur.record(key, r, &mut out);
                     }
+                    cur.seen_status.retain(|k, _| live.contains(k));
                     // Only once the list was read: else the next sweep would fire for MRs that
                     // were already red.
                     cur.swept = true;

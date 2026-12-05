@@ -17,7 +17,7 @@ pub struct Ctx {
     pub paths: Paths,
     cfg: RwLock<Arc<Config>>,
     db: Mutex<Db>,
-    pub forges: HashMap<(ForgeKind, String), tokio::sync::Mutex<Forge>>,
+    forges: RwLock<HashMap<(ForgeKind, String), Arc<Forge>>>,
     clones: RwLock<Arc<CloneMap>>,
     /// Jobs with a task in flight, and their repo (for per-repo limits).
     running: Mutex<HashMap<i64, RepoId>>,
@@ -35,8 +35,18 @@ impl Ctx {
     pub fn db<T>(&self, f: impl FnOnce(&mut Db) -> Result<T>) -> Result<T> {
         f(&mut self.db.lock().unwrap())
     }
-    pub fn forge(&self, repo: &RepoId) -> Result<&tokio::sync::Mutex<Forge>> {
-        self.forges.get(&(repo.forge, repo.host.clone())).with_context(|| format!("no {} account for {}", repo.forge.as_str(), repo.host))
+    pub fn forge(&self, repo: &RepoId) -> Result<Arc<Forge>> {
+        self.forge_by_key(&(repo.forge, repo.host.clone())).with_context(|| format!("no {} account for {}", repo.forge.as_str(), repo.host))
+    }
+    pub fn forge_by_key(&self, key: &(ForgeKind, String)) -> Option<Arc<Forge>> {
+        self.forges.read().unwrap().get(key).cloned()
+    }
+    pub fn forge_keys(&self) -> Vec<(ForgeKind, String)> {
+        self.forges.read().unwrap().keys().cloned().collect()
+    }
+    #[cfg(test)]
+    pub fn set_forge(&self, key: (ForgeKind, String), forge: Arc<Forge>) {
+        self.forges.write().unwrap().insert(key, forge);
     }
     pub fn clone_for(&self, repo: &RepoId) -> Option<std::path::PathBuf> {
         let map = self.clones.read().unwrap();
@@ -82,12 +92,12 @@ impl Ctx {
 }
 
 /// Build forge clients for every configured account and log in.
-pub async fn connect(cfg: &Config) -> Result<HashMap<(ForgeKind, String), tokio::sync::Mutex<Forge>>> {
+pub async fn connect(cfg: &Config) -> Result<HashMap<(ForgeKind, String), Arc<Forge>>> {
     let mut out = HashMap::new();
     for a in &cfg.accounts {
         let f = connect_one(a).await?;
         tracing::info!("logged in to {} as {}", a.host(), f.me());
-        out.insert((a.forge, a.host().to_string()), tokio::sync::Mutex::new(f));
+        out.insert((a.forge, a.host().to_string()), Arc::new(f));
     }
     Ok(out)
 }
@@ -148,7 +158,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         paths: paths.clone(),
         cfg: RwLock::new(Arc::new(cfg)),
         db: Mutex::new(db),
-        forges,
+        forges: RwLock::new(forges),
         clones: RwLock::new(Arc::new(clones)),
         running: Mutex::new(HashMap::new()),
         clone_locks: Mutex::new(HashMap::new()),
@@ -159,7 +169,8 @@ pub async fn run(paths: Paths) -> Result<()> {
     let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _watcher = watch(&paths, dirty.clone());
 
-    let mut next_poll: HashMap<(ForgeKind, String), Instant> = HashMap::new();
+    let next_poll: Arc<Mutex<HashMap<(ForgeKind, String), Instant>>> = Arc::new(Mutex::new(HashMap::new()));
+    let poll_busy: Mutex<HashMap<(ForgeKind, String), Arc<std::sync::atomic::AtomicBool>>> = Mutex::new(HashMap::new());
     let mut last_scan = Instant::now();
     let mut last_housekeeping: Option<Instant> = None;
     let mut last_jira: Option<Instant> = None;
@@ -176,18 +187,8 @@ pub async fn run(paths: Paths) -> Result<()> {
             last_scan = Instant::now();
         }
         let cfg = ctx.cfg();
-        for key in ctx.forges.keys() {
-            if next_poll.get(key).is_some_and(|t| Instant::now() < *t) {
-                continue;
-            }
-            let wait = match poll(&ctx, key).await {
-                Ok(server_min) => cfg.poll_interval.max(Duration::from_secs(server_min)),
-                Err(e) => {
-                    tracing::warn!("poll {}: {e:#}", key.1);
-                    cfg.poll_interval * 2
-                }
-            };
-            next_poll.insert(key.clone(), Instant::now() + wait);
+        for key in ctx.forge_keys() {
+            poll_tick(&ctx, key, &next_poll, &poll_busy, cfg.poll_interval);
         }
         jira_tick(&ctx, &mut last_jira, &jira_busy, cfg.sweep_interval);
         if let Err(e) = cancel_jobs(&ctx) {
@@ -215,6 +216,42 @@ pub async fn run(paths: Paths) -> Result<()> {
             });
         }
     }
+}
+
+/// Poll one account off the 5s main loop (at most one in-flight poll per account), so slow
+/// sweeps or network outages never stall shutdown, cancellation, dispatch, or job starts.
+fn poll_tick(
+    ctx: &Arc<Ctx>,
+    key: (ForgeKind, String),
+    next_poll: &Arc<Mutex<HashMap<(ForgeKind, String), Instant>>>,
+    busy_map: &Mutex<HashMap<(ForgeKind, String), Arc<std::sync::atomic::AtomicBool>>>,
+    poll_interval: Duration,
+) {
+    if next_poll.lock().unwrap().get(&key).is_some_and(|t| Instant::now() < *t) {
+        return;
+    }
+    let busy = busy_map.lock().unwrap().entry(key.clone()).or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false))).clone();
+    if busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let (c, next_poll) = (ctx.clone(), next_poll.clone());
+    tokio::spawn(async move {
+        struct Done(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _done = Done(busy);
+        let wait = match poll(&c, &key).await {
+            Ok(server_min) => poll_interval.max(Duration::from_secs(server_min)),
+            Err(e) => {
+                tracing::warn!("poll {}: {e:#}", key.1);
+                poll_interval * 2
+            }
+        };
+        next_poll.lock().unwrap().insert(key, Instant::now() + wait);
+    });
 }
 
 /// Jira pickup every `interval`: off the loop (each `acli` call takes a moment), one pass at a time.
@@ -246,12 +283,31 @@ fn jira_tick(ctx: &Arc<Ctx>, last: &mut Option<Instant>, busy: &Arc<std::sync::a
 /// `kv` key: the last Jira pickup error (an `acli` site left wrong, a login gone, a bad JQL).
 pub const JIRA_ERROR: &str = "jira_error";
 
-pub(crate) fn reload(ctx: &Ctx) {
+pub(crate) fn reload(ctx: &Arc<Ctx>) {
     match Config::load(&ctx.paths) {
         Ok(c) => {
             let clones = repos::scan(&c.code_dir(), c.scan_depth, &c.accounts);
             *ctx.clones.write().unwrap() = Arc::new(clones);
+            let wanted: HashSet<(ForgeKind, String)> = c.accounts.iter().map(|a| (a.forge, a.host().to_string())).collect();
+            let to_add: Vec<crate::config::Account> = {
+                let mut forges = ctx.forges.write().unwrap();
+                forges.retain(|k, _| wanted.contains(k));
+                c.accounts.iter().filter(|a| !forges.contains_key(&(a.forge, a.host().to_string()))).cloned().collect()
+            };
             *ctx.cfg.write().unwrap() = Arc::new(c);
+            for acct in to_add {
+                let c = ctx.clone();
+                tokio::spawn(async move {
+                    let key = (acct.forge, acct.host().to_string());
+                    match connect_one(&acct).await {
+                        Ok(f) => {
+                            tracing::info!("connected reloaded account {} as {}", acct.host(), f.me());
+                            c.forges.write().unwrap().insert(key, Arc::new(f));
+                        }
+                        Err(e) => tracing::warn!("connect reloaded account {}: {e:#}", acct.host()),
+                    }
+                });
+            }
             tracing::info!("config reloaded");
         }
         Err(e) => tracing::error!("config not reloaded, keeping the previous one: {e:#}"),
@@ -274,7 +330,9 @@ fn watch(paths: &Paths, dirty: Arc<std::sync::atomic::AtomicBool>) -> Option<::n
 pub(crate) async fn poll(ctx: &Ctx, key: &(ForgeKind, String)) -> Result<u64> {
     let cfg = ctx.cfg();
     let subs = ctx.subscribed(&cfg);
-    let mut forge = ctx.forges[key].lock().await;
+    let Some(forge) = ctx.forge_by_key(key) else {
+        return Ok(0);
+    };
     let mine: Vec<_> = subs.iter().filter(|(r, _)| r.forge == key.0 && r.host == key.1).collect();
     let set: HashSet<String> = mine.iter().map(|(r, _)| r.path.clone()).collect();
     let labels: HashMap<String, String> =
@@ -285,12 +343,14 @@ pub(crate) async fn poll(ctx: &Ctx, key: &(ForgeKind, String)) -> Result<u64> {
     }
     let ckey = format!("cursor:{}:{}", key.0.as_str(), key.1);
     let mut cursor: Cursor = ctx.db(|d| d.get_json(&ckey))?;
+    let prev_status = cursor.seen_status.clone();
     let events = forge.poll(&mut cursor).await?;
     let me = forge.me().to_string();
     let me_id = forge.me_id();
-    // CI went green → reset CI-fix attempt counters.
+    // CI newly transitioned to green → reset CI-fix attempt counters.
     for (k, st) in &cursor.seen_status {
         if st.contains("green")
+            && !prev_status.get(k).is_some_and(|p| p.contains("green"))
             && let Some((repo, n)) = k.rsplit_once('#')
             && let (Some(r), Ok(n)) = (RepoId::parse_key(repo), n.parse())
         {
@@ -298,7 +358,6 @@ pub(crate) async fn poll(ctx: &Ctx, key: &(ForgeKind, String)) -> Result<u64> {
             ctx.db(|d| d.set_ci_attempts(&r, crate::forge::Target::Pr, n, 0))?;
         }
     }
-    drop(forge);
     // Intake first, cursor second: a crash in between re-reads (de-duplicated) instead of losing.
     for e in events {
         // Someone else now holding your old login is never you.
@@ -335,7 +394,9 @@ pub(crate) async fn poll(ctx: &Ctx, key: &(ForgeKind, String)) -> Result<u64> {
 pub(crate) async fn pr_commands(ctx: &Ctx, key: &(ForgeKind, String)) -> Result<()> {
     // ponytail: newest job per PR, waiting or touched in 3 days; one API call each per poll.
     let jobs = ctx.db(|d| d.command_jobs(crate::state::now() - 3 * 86400))?;
-    let forge = ctx.forges[key].lock().await;
+    let Some(forge) = ctx.forge_by_key(key) else {
+        return Ok(());
+    };
     // A Jira job has no PR/MR of its own number to read commands from.
     for j in jobs.iter().filter(|j| j.repo.forge == key.0 && j.repo.host == key.1 && j.target != crate::forge::Target::Jira) {
         let since = jiff::Timestamp::from_second(j.created_at)?.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -454,7 +515,7 @@ pub async fn intake(ctx: &Ctx, cfg: &Config, me: &str, mut e: Event) -> Result<(
     // A deny-team lookup that fails must not let the author through: send them to the inbox.
     let mut deny_unknown = false;
     if !own && (!s.trust.allow_teams.is_empty() || !s.trust.deny_teams.is_empty()) {
-        let forge = ctx.forge(&e.repo)?.lock().await;
+        let forge = ctx.forge(&e.repo)?;
         for t in s.trust.allow_teams.iter().chain(&s.trust.deny_teams) {
             match forge.in_team(t, &e.author).await {
                 Ok(true) => {
@@ -763,7 +824,7 @@ pub async fn offline_ctx(paths: &Paths, cfg: Config) -> Result<Ctx> {
         paths: paths.clone(),
         cfg: RwLock::new(Arc::new(cfg)),
         db: Mutex::new(Db::open(&paths.db())?),
-        forges,
+        forges: RwLock::new(forges),
         clones: RwLock::new(Arc::new(clones)),
         running: Mutex::new(HashMap::new()),
         clone_locks: Mutex::new(HashMap::new()),
@@ -777,7 +838,7 @@ pub fn test_ctx(paths: Paths, cfg: Config, clones: CloneMap) -> Ctx {
         paths,
         cfg: RwLock::new(Arc::new(cfg)),
         db: Mutex::new(Db::memory().unwrap()),
-        forges: HashMap::new(),
+        forges: RwLock::new(HashMap::new()),
         clones: RwLock::new(Arc::new(clones)),
         running: Mutex::new(HashMap::new()),
         clone_locks: Mutex::new(HashMap::new()),

@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 pub struct GitHub {
@@ -17,12 +17,8 @@ pub struct GitHub {
     /// The token user's numeric id: commands on PRs are only taken from this id.
     pub me_id: u64,
     pub api: Api,
-    /// Maintainer label per repo (from config), to detect label requests.
-    pub labels: HashMap<String, String>,
-    /// Repos the user subscribed to (`owner/name`). Everything else is skipped before any
-    /// per-thread API call, which keeps us well inside rate limits.
-    pub subscribed: std::collections::HashSet<String>,
-    pub sweep_every: std::time::Duration,
+    /// Watched repos, maintainer labels, and sweep interval (updated on config reload).
+    pub watch: std::sync::RwLock<super::WatchConfig>,
     team_cache: super::Ttl<String, Vec<String>>,
     perm_cache: super::Ttl<String, Role>,
 }
@@ -174,9 +170,7 @@ impl GitHub {
             me: String::new(),
             me_id: 0,
             api,
-            labels: HashMap::new(),
-            subscribed: HashSet::default(),
-            sweep_every: std::time::Duration::from_secs(600),
+            watch: std::sync::RwLock::new(super::WatchConfig::default()),
             team_cache: super::Ttl::default(),
             perm_cache: super::Ttl::default(),
         }
@@ -197,7 +191,8 @@ impl GitHub {
         Ok(())
     }
 
-    pub async fn poll(&mut self, cur: &mut Cursor) -> Result<Vec<Event>> {
+    pub async fn poll(&self, cur: &mut Cursor) -> Result<Vec<Event>> {
+        let watch = self.watch.read().unwrap().clone();
         // Overlapping window: forges index late and clocks drift. Repeats are de-duplicated.
         let since = cur.since.as_deref().map(super::overlap);
         let mut path = "/notifications?all=true&per_page=50".to_string();
@@ -219,7 +214,7 @@ impl GitHub {
                     }
                 }
                 let mut failed = false;
-                for t in threads.iter().filter(|t| self.subscribed.contains(&t.repository.full_name.to_ascii_lowercase())) {
+                for t in threads.iter().filter(|t| watch.subscribed.contains(&t.repository.full_name.to_ascii_lowercase())) {
                     if let Err(e) = self.thread_events(t, since.as_deref(), &mut out).await {
                         tracing::warn!("{}: {e:#}", t.repository.full_name);
                         failed = true;
@@ -233,7 +228,7 @@ impl GitHub {
             }
         }
         let catch_up = super::catch_up_since(cur.last_sweep, cur.swept);
-        if cur.sweep_due(self.sweep_every) {
+        if cur.sweep_due(watch.sweep_every) {
             match self.sweep(cur, catch_up.as_deref()).await {
                 Ok(evs) => out.extend(evs),
                 Err(e) => tracing::warn!("sweep: {e:#}"),
@@ -316,11 +311,12 @@ impl GitHub {
         }
 
         // Maintainer label requests (on issues or others' PRs).
-        if !mine && let Some(label) = self.labels.get(&r.to_ascii_lowercase()) {
+        let label = self.watch.read().unwrap().labels.get(&r.to_ascii_lowercase()).cloned();
+        if !mine && let Some(label) = label {
             let evs: Vec<IssueEvent> = self.api.get_all(&format!("/repos/{r}/issues/{number}/events?per_page=100"), 10).await?;
             for ev in evs.into_iter().filter(|e| e.event == "labeled" && after(&e.created_at)) {
                 let (Some(l), Some(actor)) = (&ev.label, &ev.actor) else { continue };
-                if !l.name.eq_ignore_ascii_case(label) {
+                if !l.name.eq_ignore_ascii_case(&label) {
                     continue;
                 }
                 let role = self.role_of(r, &actor.login).await.unwrap_or(Role::None);
@@ -393,12 +389,15 @@ impl GitHub {
     /// `catch_up`: also re-read reviews and comments since then, in case a notification never
     /// came (GitHub sometimes delivers them late, after the poll window has moved on).
     async fn sweep(&self, cur: &mut Cursor, catch_up: Option<&str>) -> Result<Vec<Event>> {
+        let subscribed = self.watch.read().unwrap().subscribed.clone();
         let mut out = Vec::new();
+        let mut live = HashSet::new();
         for (repo, n) in self.my_open().await? {
-            if !self.subscribed.contains(&repo.path.to_ascii_lowercase()) {
+            if !subscribed.contains(&repo.path.to_ascii_lowercase()) {
                 continue;
             }
             let key = format!("{}#{n}", repo.key());
+            live.insert(key.clone());
             let prev = cur.seen_status.get(&key).cloned().unwrap_or_default();
             let r = self.sweep_pr(&repo, n, &prev).await;
             cur.record(key, r, &mut out);
@@ -408,6 +407,7 @@ impl GitHub {
                 tracing::warn!("catch up {repo}#{n}: {e:#}");
             }
         }
+        cur.seen_status.retain(|k, _| live.contains(k));
         cur.swept = true;
         Ok(out)
     }
@@ -516,8 +516,28 @@ impl GitHub {
                 return String::new();
             }
         };
-        // The signed URL needs no token: fetch it with the client that has none.
-        let got = async { crate::http::plain().get(&url).send().await?.error_for_status()?.text().await }.await;
+        // The signed URL needs no token: stream with a bounded rolling tail so huge Actions logs
+        // never OOM the daemon.
+        let got: Result<String> = async {
+            const MAX_TAIL: usize = 512 * 1024;
+            const MAX_READ: usize = 16 * 1024 * 1024;
+            let mut resp = crate::http::plain().get(&url).send().await?.error_for_status()?;
+            let mut tail: Vec<u8> = Vec::new();
+            let mut total = 0usize;
+            while let Some(chunk) = resp.chunk().await? {
+                total = total.saturating_add(chunk.len());
+                tail.extend_from_slice(&chunk);
+                if tail.len() > MAX_TAIL * 2 {
+                    let keep = tail.len() - MAX_TAIL;
+                    tail.drain(..keep);
+                }
+                if total >= MAX_READ {
+                    break;
+                }
+            }
+            Ok(String::from_utf8_lossy(&tail).into_owned())
+        }
+        .await;
         got.map_or_else(
             |e| {
                 tracing::warn!("log of {r} job {id}: {e}");

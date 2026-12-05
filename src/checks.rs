@@ -173,14 +173,25 @@ fn iban_ok(s: &str) -> bool {
     }) == Some(1)
 }
 
-/// Every run of consecutive space/dash-separated groups in `m`, joined, that `ok` accepts. A
-/// number is written as one run or as groups, so this finds it next to an expiry date, a CVV or
-/// a following word without matching inside a longer number.
-/// ponytail: O(groups²) per match; matches are short.
-fn group_runs(m: &str, from_start: bool, ok: impl Fn(&str) -> bool) -> Option<String> {
+/// Every run of consecutive space/dash-separated groups in `m`, joined, that `ok` accepts,
+/// bounded by `max_len` characters so complexity stays linear in the number of groups.
+fn group_runs(m: &str, from_start: bool, max_len: usize, ok: impl Fn(&str) -> bool) -> Option<String> {
     let g: Vec<&str> = m.split([' ', '-']).collect();
     let starts = if from_start { 0..1 } else { 0..g.len() };
-    starts.flat_map(|a| (a + 1..=g.len()).map(move |b| (a, b))).map(|(a, b)| g[a..b].concat()).find(|c| ok(c))
+    let mut buf = String::with_capacity(max_len);
+    for a in starts {
+        buf.clear();
+        for part in &g[a..] {
+            if buf.len().saturating_add(part.len()) > max_len {
+                break;
+            }
+            buf.push_str(part);
+            if ok(&buf) {
+                return Some(buf);
+            }
+        }
+    }
+    None
 }
 
 /// Card numbers (Luhn-valid) and IBANs (mod-97-valid) in `text`, redacted.
@@ -188,12 +199,12 @@ fn group_runs(m: &str, from_start: bool, ok: impl Fn(&str) -> bool) -> Option<St
 pub fn personal_data(text: &str) -> Vec<String> {
     let mut hits = Vec::new();
     for m in CARD.find_iter(text) {
-        if let Some(d) = group_runs(m.as_str(), false, |c| card_ok(c) && !EXAMPLE_PII.contains(&c)) {
+        if let Some(d) = group_runs(m.as_str(), false, 19, |c| card_ok(c) && !EXAMPLE_PII.contains(&c)) {
             hits.push(format!("card number {}… [redacted]", &d[..4]));
         }
     }
     for m in IBAN.find_iter(text) {
-        if let Some(s) = group_runs(m.as_str(), true, |c| iban_ok(c) && !EXAMPLE_PII.contains(&c)) {
+        if let Some(s) = group_runs(m.as_str(), true, 34, |c| iban_ok(c) && !EXAMPLE_PII.contains(&c)) {
             hits.push(format!("IBAN {}… [redacted]", &s[..4]));
         }
     }
@@ -598,5 +609,13 @@ mod tests {
         let repo_over: toml::Table = "[checks]\nprotected = [\"[bad\"]\n".parse().unwrap();
         assert!(crate::config::Config::parse("").unwrap().resolve(Some(&repo_over)).is_err());
         assert!(crate::config::Config::parse("[defaults.checks]\nprotected = [\"secrets/**\"]\nhold = [\"db/*.sql\"]\n").is_ok());
+    }
+
+    #[test]
+    fn group_runs_stays_linear_on_long_numeric_runs() {
+        let long: String = (0..500).map(|_| "12").collect::<Vec<_>>().join(" ");
+        let t0 = std::time::Instant::now();
+        assert_eq!(personal_data(&long), Vec::<String>::new());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "must not exhibit cubic blowup");
     }
 }
