@@ -190,7 +190,7 @@ impl GitLab {
         let mrs: Vec<Mr> = self.api.get_all(&format!("/merge_requests?scope=created_by_me&state=opened&per_page=100{upd}"), 10).await?;
         for mr in &mrs {
             let repo = self.repo(&mr.references.full);
-            if !self.subscribed.contains(&repo.path) {
+            if !self.subscribed.contains(&repo.path.to_ascii_lowercase()) {
                 continue;
             }
             if let Err(e) = self.mr_notes(&repo, mr.project_id, mr.iid, true, &after, &mut out).await {
@@ -229,7 +229,7 @@ impl GitLab {
             // the MR itself changing.
             match self.api.get_all::<Mr>("/merge_requests?scope=created_by_me&state=opened&per_page=100", 10).await {
                 Ok(open) => {
-                    for mr in open.iter().filter(|m| self.subscribed.contains(&self.repo(&m.references.full).path)) {
+                    for mr in open.iter().filter(|m| self.subscribed.contains(&self.repo(&m.references.full).path.to_ascii_lowercase())) {
                         let repo = self.repo(&mr.references.full);
                         let r = self.sweep_one(&repo, mr.project_id, mr.iid).await;
                         cur.record(format!("{}#{}", repo.key(), mr.iid), r, &mut out);

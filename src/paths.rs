@@ -31,8 +31,26 @@ impl Paths {
     pub fn repos_dir(&self) -> PathBuf {
         self.config_dir.join("repos")
     }
-    pub fn repo_file(&self, repo: &crate::forge::RepoId) -> PathBuf {
+    /// Host-qualified repo settings path: `repos/<forge>/<host>/<path>.toml`.
+    pub fn repo_file_host(&self, repo: &crate::forge::RepoId) -> PathBuf {
+        self.repos_dir().join(repo.forge.as_str()).join(&repo.host).join(format!("{}.toml", repo.path))
+    }
+    /// Legacy host-less repo settings path: `repos/<forge>/<path>.toml`.
+    pub fn legacy_repo_file(&self, repo: &crate::forge::RepoId) -> PathBuf {
         self.repos_dir().join(repo.forge.as_str()).join(format!("{}.toml", repo.path))
+    }
+    /// The repo's settings file. Uses `repos/<forge>/<host>/<path>.toml` so multiple hosts of the
+    /// same forge never collide, falling back to an existing legacy `repos/<forge>/<path>.toml`
+    /// on the forge's default host.
+    pub fn repo_file(&self, repo: &crate::forge::RepoId) -> PathBuf {
+        let host_path = self.repo_file_host(repo);
+        if !host_path.exists() && repo.host.eq_ignore_ascii_case(repo.forge.default_host()) {
+            let legacy = self.legacy_repo_file(repo);
+            if legacy.exists() {
+                return legacy;
+            }
+        }
+        host_path
     }
     /// A path from config: `~/` expanded, relative to the config folder.
     pub fn resolve(&self, p: &str) -> PathBuf {
@@ -135,6 +153,7 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forge::{ForgeKind, RepoId};
 
     #[test]
     fn create_private_temp_uses_private_dir_and_unique_files() {
@@ -151,5 +170,22 @@ mod tests {
             assert_eq!(std::fs::metadata(p.tmp_dir()).unwrap().permissions().mode() & 0o777, 0o700);
             assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn repo_file_separates_hosts_and_keeps_default_host_legacy_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::at(&d.path().join("cfg"), &d.path().join("data"));
+        let gl_default = RepoId::new(ForgeKind::GitLab, "gitlab.com", "acme/api");
+        let gl_corp = RepoId::new(ForgeKind::GitLab, "gitlab.corp.com", "acme/api");
+        assert_ne!(p.repo_file(&gl_default), p.repo_file(&gl_corp));
+        assert_eq!(p.repo_file(&gl_corp), p.repos_dir().join("gitlab/gitlab.corp.com/acme/api.toml"));
+
+        // Existing legacy file on the default host is still read/used, while another host never sees it.
+        let legacy = p.legacy_repo_file(&gl_default);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "subscribed = true\n").unwrap();
+        assert_eq!(p.repo_file(&gl_default), legacy);
+        assert_eq!(p.repo_file(&gl_corp), p.repos_dir().join("gitlab/gitlab.corp.com/acme/api.toml"));
     }
 }

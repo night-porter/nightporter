@@ -1060,7 +1060,7 @@ pub async fn gc(ctx: &Ctx, all: bool) -> Result<()> {
             continue;
         }
         let wt = PathBuf::from(&j.worktree);
-        if !wt.exists() || ctx.db(|d| d.pr_busy(&j.repo, j.number))? {
+        if !wt.exists() || ctx.db(|d| d.pr_busy(&j.repo, j.target, j.number))? {
             continue;
         }
         let old = wt.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e > idle);
@@ -1078,7 +1078,7 @@ pub async fn gc(ctx: &Ctx, all: bool) -> Result<()> {
         };
         if all || old || closed {
             let _clone_lock = if j.meta.clone.is_empty() { None } else { Some(ctx.lock_clone(Path::new(&j.meta.clone)).await) };
-            if !wt.exists() || ctx.db(|d| d.pr_busy(&j.repo, j.number))? {
+            if !wt.exists() || ctx.db(|d| d.pr_busy(&j.repo, j.target, j.number))? {
                 continue;
             }
             if let Err(e) = remove(&ctx.paths, &cfg, &j).await {

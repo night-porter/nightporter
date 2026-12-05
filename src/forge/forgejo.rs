@@ -212,7 +212,7 @@ impl Forgejo {
         let mut out = Vec::new();
         let threads: Vec<Thread> = self.api.get_all(&path, 10).await?;
         let mut failed = false;
-        for t in threads.iter().filter(|t| self.subscribed.contains(&t.repository.full_name)) {
+        for t in threads.iter().filter(|t| self.subscribed.contains(&t.repository.full_name.to_ascii_lowercase())) {
             if let Err(e) = self.thread_events(t, since.as_deref(), &mut out).await {
                 tracing::warn!("{}: {e:#}", t.repository.full_name);
                 failed = true;
@@ -302,7 +302,7 @@ impl Forgejo {
 
         // Maintainer label requests (on issues or others' PRs). A label comment's body is "1"
         // when the label was added, empty when removed.
-        if !mine && let Some(label) = self.labels.get(r) {
+        if !mine && let Some(label) = self.labels.get(&r.to_ascii_lowercase()) {
             let tl: Vec<TimelineItem> = self.api.get_all(&format!("/repos/{r}/issues/{number}/timeline?limit=50{since_q}"), 10).await?;
             for i in tl.into_iter().filter(|i| i.kind == "label" && i.body == "1" && after(&i.created_at)) {
                 let (Some(l), Some(u)) = (i.label, i.user) else { continue };
@@ -380,7 +380,7 @@ impl Forgejo {
     /// `catch_up`: also re-read comments and reviews since then (see GitHub's sweep).
     async fn sweep(&self, cur: &mut Cursor, catch_up: Option<&str>) -> Result<Vec<Event>> {
         let mut out = Vec::new();
-        for (repo, n) in self.my_open().await?.into_iter().filter(|(r, _)| self.subscribed.contains(&r.path)) {
+        for (repo, n) in self.my_open().await?.into_iter().filter(|(r, _)| self.subscribed.contains(&r.path.to_ascii_lowercase())) {
             let key = format!("{}#{n}", repo.key());
             let prev = cur.seen_status.get(&key).cloned().unwrap_or_default();
             let r = self.sweep_pr(&repo, n, &prev).await;

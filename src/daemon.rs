@@ -39,7 +39,13 @@ impl Ctx {
         self.forges.get(&(repo.forge, repo.host.clone())).with_context(|| format!("no {} account for {}", repo.forge.as_str(), repo.host))
     }
     pub fn clone_for(&self, repo: &RepoId) -> Option<std::path::PathBuf> {
-        self.clones.read().unwrap().get(repo).cloned()
+        let map = self.clones.read().unwrap();
+        map.get(repo).or_else(|| map.iter().find(|(k, _)| k.eq_ci(repo)).map(|(_, v)| v)).cloned()
+    }
+    /// Resolve `repo` to the exact `RepoId` known from local clones (case-insensitive match).
+    pub fn canonical_repo(&self, repo: &RepoId) -> Option<RepoId> {
+        let map = self.clones.read().unwrap();
+        if map.contains_key(repo) { Some(repo.clone()) } else { map.keys().find(|k| k.eq_ci(repo)).cloned() }
     }
     pub fn clones(&self) -> Arc<CloneMap> {
         self.clones.read().unwrap().clone()
@@ -288,7 +294,8 @@ pub(crate) async fn poll(ctx: &Ctx, key: &(ForgeKind, String)) -> Result<u64> {
             && let Some((repo, n)) = k.rsplit_once('#')
             && let (Some(r), Ok(n)) = (RepoId::parse_key(repo), n.parse())
         {
-            ctx.db(|d| d.set_ci_attempts(&r, n, 0))?;
+            let r = ctx.canonical_repo(&r).unwrap_or(r);
+            ctx.db(|d| d.set_ci_attempts(&r, crate::forge::Target::Pr, n, 0))?;
         }
     }
     drop(forge);
@@ -401,7 +408,10 @@ fn ci_failure_key<'a>(evs: impl Iterator<Item = &'a Event>) -> String {
 }
 
 /// Classify one event: pending (trusted), inbox (unknown author) or dropped.
-pub async fn intake(ctx: &Ctx, cfg: &Config, me: &str, e: Event) -> Result<()> {
+pub async fn intake(ctx: &Ctx, cfg: &Config, me: &str, mut e: Event) -> Result<()> {
+    if let Some(local) = ctx.canonical_repo(&e.repo) {
+        e.repo = local;
+    }
     let s = cfg.settings_for(&ctx.paths, &e.repo)?;
     let own = e.author.eq_ignore_ascii_case(me);
     let drop = |reason: &str| ctx.db(|d| d.add_event(&e, Disposition::Dropped, reason).map(|_| ()));
@@ -507,27 +517,29 @@ fn cancel_jobs(ctx: &Ctx) -> Result<()> {
 }
 
 /// A PR's or issue's events.
-type Group = ((RepoId, u64), Vec<(Event, i64)>, String);
+type Group = ((RepoId, crate::forge::Target, u64), Vec<(Event, i64)>, String);
 
 /// Pending events per PR or issue, with the retry flags set for it, in the order to dispatch:
 /// started by hand first, then your own PRs; backlog sweeps take what's left, and never the last
 /// quarter of the daily cap, so a few hundred queued issues can't crowd out tonight's review comments.
 fn pending_groups(ctx: &Ctx) -> Result<Vec<Group>> {
-    let mut groups: BTreeMap<(RepoId, u64), Vec<(Event, i64)>> = BTreeMap::new();
+    let mut groups: BTreeMap<(RepoId, crate::forge::Target, u64), Vec<(Event, i64)>> = BTreeMap::new();
     let stopped = ctx.db(|d| d.prefixed("stopped:"))?;
     for (e, seen) in ctx.db(|d| d.events_with(Disposition::Pending))? {
         // Held by `/nightporter stop`; they go ahead after `/nightporter resume`.
         if stopped.contains_key(crate::actions::stop_key(&e.repo, e.target, e.number).trim_start_matches("stopped:")) {
             continue;
         }
-        groups.entry((e.repo.clone(), e.number)).or_default().push((e, seen));
+        groups.entry((e.repo.clone(), e.target, e.number)).or_default().push((e, seen));
     }
     let mut flags = ctx.db(|d| d.prefixed("retry:"))?;
     let mut groups: Vec<Group> = groups
         .into_iter()
-        .map(|((repo, n), evs)| {
-            let f = flags.remove(crate::actions::retry_key(&repo, n).trim_start_matches("retry:")).unwrap_or_default();
-            ((repo, n), evs, f)
+        .map(|((repo, target, n), evs)| {
+            let key = crate::actions::retry_key(&repo, target, n);
+            let f =
+                flags.remove(key.trim_start_matches("retry:")).or_else(|| flags.remove(&format!("{}#{n}", repo.key()))).unwrap_or_default();
+            ((repo, target, n), evs, f)
         })
         .collect();
     groups.sort_by_key(|(_, evs, f)| (!crate::actions::retry_flags(f).0, evs.iter().all(|(e, _)| crate::sweep::is_sweep(e))));
@@ -562,7 +574,7 @@ pub fn dispatch(ctx: &Ctx) -> Result<()> {
     let now = crate::state::now();
     let tz_now = jiff::ZonedDateTime::now();
     let sweep_cap = cfg.daily_job_cap - cfg.daily_job_cap / 4;
-    for ((repo, n), evs, flags) in groups {
+    for ((repo, target, n), evs, flags) in groups {
         let (now_, fresh_over) = crate::actions::retry_flags(&flags);
         let burst_open = burst_left.is_some_and(|l| l != Some(0));
         if paused && !now_ {
@@ -582,7 +594,7 @@ pub fn dispatch(ctx: &Ctx) -> Result<()> {
         if !now_ && now - last < i64::try_from(s.debounce.as_secs()).unwrap_or(i64::MAX) {
             continue;
         }
-        if ctx.db(|d| d.pr_busy(&repo, n))? || (!now_ && over_monthly_budget(ctx, &s, &repo, &tz_now)?) {
+        if ctx.db(|d| d.pr_busy(&repo, target, n))? || (!now_ && over_monthly_budget(ctx, &s, &repo, &tz_now)?) {
             continue;
         }
         let today = ctx.db(|d| d.jobs_since(now - 86400))?;
@@ -598,7 +610,7 @@ pub fn dispatch(ctx: &Ctx) -> Result<()> {
         let verb = evs.iter().find_map(|(e, _)| e.verb);
         let mode = if verb.is_some() { Mode::Maintainer } else { Mode::MyPrs };
         let ids: Vec<String> = evs.iter().map(|(e, _)| e.id.clone()).collect();
-        if !check_loop_guards(ctx, &repo, n, &s, &evs)? {
+        if !check_loop_guards(ctx, &repo, target, n, &s, &evs)? {
             continue;
         }
         let kinds: Vec<_> = match verb {
@@ -608,7 +620,6 @@ pub fn dispatch(ctx: &Ctx) -> Result<()> {
         // CI output is untrusted text: such jobs wait for you unless the repo opts in.
         let ci = evs.iter().any(|(e, _)| e.trigger == Trigger::CiFailure);
         let level = s.level_for(matches!(mode, Mode::Maintainer), &kinds, ci);
-        let target = evs[0].0.target;
         let id = ctx.db(|d| d.create_job(&repo, target, n, &crate::state::enum_str(&mode), level.as_str(), &ids))?;
         let meta = JobMeta {
             jira: ctx.db(|d| crate::sweep::jira_claim(d, &repo, n))?.map(|c| c.issue),
@@ -623,7 +634,8 @@ pub fn dispatch(ctx: &Ctx) -> Result<()> {
         }
         ctx.db(|d| d.set_meta(id, &meta))?;
         if !flags.is_empty() {
-            ctx.db(|d| d.del(&crate::actions::retry_key(&repo, n)))?;
+            ctx.db(|d| d.del(&crate::actions::retry_key(&repo, target, n)))?;
+            ctx.db(|d| d.del(&format!("retry:{}#{n}", repo.key())))?;
         }
         tracing::info!("job {id}: {} ({} event(s), {})", crate::state::place(&repo, n, meta.jira.as_ref()), ids.len(), level.as_str());
     }
@@ -632,18 +644,25 @@ pub fn dispatch(ctx: &Ctx) -> Result<()> {
 
 /// Review-bot and CI-fix loop guards. Drops only the offending events (so human comments in the
 /// same batch still dispatch on the next tick) and records counters only when both guards pass.
-fn check_loop_guards(ctx: &Ctx, repo: &RepoId, n: u64, s: &crate::config::RepoSettings, evs: &[(Event, i64)]) -> Result<bool> {
+fn check_loop_guards(
+    ctx: &Ctx,
+    repo: &RepoId,
+    target: crate::forge::Target,
+    n: u64,
+    s: &crate::config::RepoSettings,
+    evs: &[(Event, i64)],
+) -> Result<bool> {
     let bot_ids: Vec<&String> = evs.iter().filter(|(e, _)| e.is_bot).map(|(e, _)| &e.id).collect();
     let next_bot_rounds = if bot_ids.is_empty() {
         None
     } else {
-        let rounds = ctx.db(|d| d.bot_rounds(repo, n))?;
+        let rounds = ctx.db(|d| d.bot_rounds(repo, target, n))?;
         if rounds >= s.max_ci_attempts {
             for id in bot_ids {
                 ctx.db(|d| d.move_event(id, Disposition::Pending, Disposition::Dropped, "review-bot rounds exhausted"))?;
             }
             let msg = format!("review bot still has comments after {rounds} rounds; stopped fixing them");
-            ctx.notify(repo, &notify::Event::about(Kind::Failed, repo, evs[0].0.target, n, &msg));
+            ctx.notify(repo, &notify::Event::about(Kind::Failed, repo, target, n, &msg));
             return Ok(false);
         }
         Some(rounds + 1)
@@ -652,10 +671,10 @@ fn check_loop_guards(ctx: &Ctx, repo: &RepoId, n: u64, s: &crate::config::RepoSe
     let next_ci = if ci_ids.is_empty() {
         None
     } else {
-        let tries = ctx.db(|d| d.ci_attempts(repo, n))?;
+        let tries = ctx.db(|d| d.ci_attempts(repo, target, n))?;
         let failure = ci_failure_key(evs.iter().map(|(e, _)| e).filter(|e| e.trigger == Trigger::CiFailure));
         // The last fix changed nothing CI can see: another run would burn the same tokens.
-        let same = tries > 0 && !failure.is_empty() && ctx.db(|d| d.ci_failure(repo, n))? == failure;
+        let same = tries > 0 && !failure.is_empty() && ctx.db(|d| d.ci_failure(repo, target, n))? == failure;
         if tries >= s.max_ci_attempts || same {
             let (reason, msg) = if same {
                 ("same CI failure as last attempt", "CI fails the same way after the last fix; stopped retrying".to_string())
@@ -665,17 +684,17 @@ fn check_loop_guards(ctx: &Ctx, repo: &RepoId, n: u64, s: &crate::config::RepoSe
             for id in ci_ids {
                 ctx.db(|d| d.move_event(id, Disposition::Pending, Disposition::Dropped, reason))?;
             }
-            ctx.notify(repo, &notify::Event::about(Kind::Failed, repo, evs[0].0.target, n, &msg));
+            ctx.notify(repo, &notify::Event::about(Kind::Failed, repo, target, n, &msg));
             return Ok(false);
         }
         Some((tries + 1, failure))
     };
     if let Some(rounds) = next_bot_rounds {
-        ctx.db(|d| d.set_bot_rounds(repo, n, rounds))?;
+        ctx.db(|d| d.set_bot_rounds(repo, target, n, rounds))?;
     }
     if let Some((tries, failure)) = next_ci {
-        ctx.db(|d| d.set_ci_attempts(repo, n, tries))?;
-        ctx.db(|d| d.set_ci_failure(repo, n, &failure))?;
+        ctx.db(|d| d.set_ci_attempts(repo, target, n, tries))?;
+        ctx.db(|d| d.set_ci_failure(repo, target, n, &failure))?;
     }
     Ok(true)
 }
@@ -885,9 +904,9 @@ mod tests {
         };
         assert!(run(names("5", 5)).await);
         assert!(run(names("6", 6)).await, "same names, unknown output: retried");
-        ctx.db(|d| d.set_ci_attempts(&repo, 7, 0)).unwrap();
+        ctx.db(|d| d.set_ci_attempts(&repo, Target::Pr, 7, 0)).unwrap();
         // Green resets it.
-        ctx.db(|d| d.set_ci_attempts(&repo, 7, 0)).unwrap();
+        ctx.db(|d| d.set_ci_attempts(&repo, Target::Pr, 7, 0)).unwrap();
         assert!(run(ci("4", 4, "assert 3 == 4")).await);
     }
 
@@ -909,7 +928,7 @@ mod tests {
         let q = ctx.db(|d| d.jobs_with(JobStatus::Queued)).unwrap();
         assert_eq!(q.len(), 1, "run now starts past pause");
         assert!(q[0].meta.front && q[0].meta.fresh);
-        assert_eq!(ctx.db(|d| d.get(&crate::actions::retry_key(&repo, 1))).unwrap(), None, "the flags are used once");
+        assert_eq!(ctx.db(|d| d.get(&crate::actions::retry_key(&repo, Target::Pr, 7))).unwrap(), None, "the flags are used once");
         ctx.db(|d| d.set_status(q[0].id, JobStatus::Running)).unwrap();
         ctx.db(|d| crate::actions::cancel(d, q[0].id)).unwrap();
         cancel_jobs(&ctx).unwrap();
@@ -922,9 +941,9 @@ mod tests {
     #[tokio::test]
     async fn retry_flags_whose_events_are_gone_are_dropped() {
         let (_d, ctx, repo) = setup("subscribed = true");
-        ctx.db(|d| d.set(&crate::actions::retry_key(&repo, 9), "fresh=abc,now")).unwrap();
+        ctx.db(|d| d.set(&crate::actions::retry_key(&repo, Target::Pr, 9), "fresh=abc,now")).unwrap();
         dispatch(&ctx).unwrap();
-        assert_eq!(ctx.db(|d| d.get(&crate::actions::retry_key(&repo, 9))).unwrap(), None);
+        assert_eq!(ctx.db(|d| d.get(&crate::actions::retry_key(&repo, Target::Pr, 9))).unwrap(), None);
     }
 
     #[tokio::test]
@@ -1048,7 +1067,7 @@ mod tests {
         intake(&ctx, &cfg, "me", ev(&repo, "h1", "alice", Role::Member, Trigger::Comment)).await.unwrap();
         dispatch(&ctx).unwrap();
         assert!(ctx.db(|d| d.jobs_with(JobStatus::Queued)).unwrap().is_empty());
-        assert_eq!(ctx.db(|d| d.bot_rounds(&repo, 7)).unwrap(), 0, "dropped CI batch must not burn bot_rounds");
+        assert_eq!(ctx.db(|d| d.bot_rounds(&repo, Target::Pr, 7)).unwrap(), 0, "dropped CI batch must not burn bot_rounds");
         // Next tick dispatches the human + bot comments cleanly.
         dispatch(&ctx).unwrap();
         let queued = ctx.db(|d| d.jobs_with(JobStatus::Queued)).unwrap();
@@ -1094,5 +1113,41 @@ mod tests {
         drop(g);
         waiter.await.unwrap();
         assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn pr_and_issue_with_same_number_dispatch_separately() {
+        let (_d, ctx, repo) = setup("subscribed = true\n[maintainer]\nenabled = true");
+        let cfg = ctx.cfg();
+        let pr_ev = Event { number: 5, target: Target::Pr, ..ev(&repo, "mr5", "alice", Role::Member, Trigger::Comment) };
+        let issue_ev = Event {
+            number: 5,
+            target: Target::Issue,
+            verb: Some(crate::forge::Verb::Triage),
+            ..ev(&repo, "iss5", "alice", Role::Member, Trigger::Comment)
+        };
+        intake(&ctx, &cfg, "me", pr_ev).await.unwrap();
+        intake(&ctx, &cfg, "me", issue_ev).await.unwrap();
+        dispatch(&ctx).unwrap();
+        let mut jobs = ctx.db(|d| d.jobs_with(JobStatus::Queued)).unwrap();
+        jobs.sort_by_key(|j| j.target);
+        assert_eq!(jobs.len(), 2, "GitLab MR !5 and issue #5 must not merge into one job");
+        assert_eq!((jobs[0].target, jobs[0].number), (Target::Pr, 5));
+        assert_eq!((jobs[1].target, jobs[1].number), (Target::Issue, 5));
+    }
+
+    #[tokio::test]
+    async fn mixed_case_repo_from_forge_matches_local_clone() {
+        let (d, ctx, repo) = setup("subscribed = true");
+        let mut clones = CloneMap::new();
+        clones.insert(repo.clone(), d.path().join("clone"));
+        let ctx = test_ctx(ctx.paths.clone(), (*ctx.cfg()).clone(), clones);
+        let upper = RepoId::new(ForgeKind::GitHub, "github.com", "O/R");
+        assert_eq!(ctx.clone_for(&upper), Some(d.path().join("clone")));
+        intake(&ctx, &ctx.cfg(), "me", ev(&upper, "c1", "alice", Role::Member, Trigger::Comment)).await.unwrap();
+        dispatch(&ctx).unwrap();
+        let jobs = ctx.db(|d| d.jobs_with(JobStatus::Queued)).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].repo, repo, "canonicalized to local clone repo casing");
     }
 }

@@ -82,7 +82,7 @@ pub async fn remove(paths: &Paths, cfg: &Config, db: &Db, id: i64) -> Result<Str
     if j.worktree.is_empty() || !Path::new(&j.worktree).is_dir() {
         bail!("job {id} has no worktree left");
     }
-    if db.pr_busy(&j.repo, j.number)? {
+    if db.pr_busy(&j.repo, j.target, j.number)? {
         bail!("a job on {} is queued, running or waiting for you: finish or dismiss it first", j.place());
     }
     let kept = crate::job::remove(paths, cfg, &j).await?;
@@ -96,7 +96,7 @@ pub async fn remove(paths: &Paths, cfg: &Config, db: &Db, id: i64) -> Result<Str
 /// worktree exists again, it goes to the trash first, so this is a swap you can undo.
 pub async fn restore(db: &Db, id: i64, which: Option<&str>) -> Result<String> {
     let j = db.job(id)?.with_context(|| format!("no job {id}"))?;
-    if db.pr_busy(&j.repo, j.number)? {
+    if db.pr_busy(&j.repo, j.target, j.number)? {
         bail!("a job on {} is queued or running: it would reset the worktree", j.place());
     }
     let clone = Path::new(&j.meta.clone);

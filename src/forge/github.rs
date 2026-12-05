@@ -219,7 +219,7 @@ impl GitHub {
                     }
                 }
                 let mut failed = false;
-                for t in threads.iter().filter(|t| self.subscribed.contains(&t.repository.full_name)) {
+                for t in threads.iter().filter(|t| self.subscribed.contains(&t.repository.full_name.to_ascii_lowercase())) {
                     if let Err(e) = self.thread_events(t, since.as_deref(), &mut out).await {
                         tracing::warn!("{}: {e:#}", t.repository.full_name);
                         failed = true;
@@ -316,7 +316,7 @@ impl GitHub {
         }
 
         // Maintainer label requests (on issues or others' PRs).
-        if !mine && let Some(label) = self.labels.get(r) {
+        if !mine && let Some(label) = self.labels.get(&r.to_ascii_lowercase()) {
             let evs: Vec<IssueEvent> = self.api.get_all(&format!("/repos/{r}/issues/{number}/events?per_page=100"), 10).await?;
             for ev in evs.into_iter().filter(|e| e.event == "labeled" && after(&e.created_at)) {
                 let (Some(l), Some(actor)) = (&ev.label, &ev.actor) else { continue };
@@ -395,7 +395,7 @@ impl GitHub {
     async fn sweep(&self, cur: &mut Cursor, catch_up: Option<&str>) -> Result<Vec<Event>> {
         let mut out = Vec::new();
         for (repo, n) in self.my_open().await? {
-            if !self.subscribed.contains(&repo.path) {
+            if !self.subscribed.contains(&repo.path.to_ascii_lowercase()) {
                 continue;
             }
             let key = format!("{}#{n}", repo.key());
