@@ -15,8 +15,8 @@ hero:
       text: Configuration
       link: /configuration
 features:
-  - title: What's new in 0.8
-    details: Steer it from the PR (stop, resume, do), ship a branch and walk away, promotions it has earned, paths that always wait for you; plus 0.7's Jira issues.
+  - title: What's new in 0.9
+    details: Antigravity CLI (agy, experimental), safer per-repo concurrency and git/gitleaks isolation, host-qualified repo configs, live account reload and a faster concurrent daemon.
     link: /whats-new
   - title: Getting started
     details: Install, run the setup wizard, subscribe to a repo and see your first job.

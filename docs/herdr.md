@@ -46,7 +46,7 @@ By default a handoff starts the agent that ran the job. `handoff_agent` picks an
 including agents Night Porter doesn't run jobs with:
 
 ```toml
-handoff_agent = "pi"   # or job, claude, opencode, codex, gemini, cursor, copilot, goose, qwen, droid, kiro
+handoff_agent = "pi"   # or job, claude, opencode, codex, gemini, agy, cursor, copilot, goose, qwen, droid, kiro
 ```
 
 | `handoff_agent` | starts |

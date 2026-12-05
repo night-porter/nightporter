@@ -200,8 +200,8 @@ Run on every push, in every mode, including `auto`:
 
 | check | can be disabled? |
 |---|---|
-| secrets in any commit's patch or message, what a merge commit itself adds, and replies and the PR summary (built-in patterns, plus gitleaks if installed) | **no** |
-| protected paths touched by any commit, not only the net diff, matched case-insensitively (CI configs for GitHub, GitLab, Forgejo/Gitea Actions, Woodpecker and others, `.git`, `.gitattributes`, agent instruction files for Claude, OpenCode, Codex, Cursor, Copilot and Gemini, git/editor hooks, `.envrc`, `.ddev`, `.devcontainer`, compose files, plus your globs) | **no** (you can only add to the list; the one opt-out, `checks.allow_env_variants`, frees `.env.*` templates and keeps `.env` protected and the secrets scan on) |
+| secrets in any commit's patch or message, what a merge commit itself adds, and replies and the PR summary (built-in patterns, plus `gitleaks` if installed — fails closed on errors or a 60s timeout and uses only your clone's `.gitleaks.toml`) | **no** |
+| protected paths touched by any commit, not only the net diff, matched case-insensitively (CI configs for GitHub, GitLab, Forgejo/Gitea Actions, Woodpecker and others, `.git`, `.gitattributes`, agent instruction files for Claude, OpenCode, Codex, Cursor, Copilot, Gemini and Antigravity (`.agent/`, `.agents/`, `.antigravity/`), git/editor hooks, `.envrc`, `.ddev`, `.devcontainer`, compose files, plus your globs) | **no** (you can only add to the list; the one opt-out, `checks.allow_env_variants`, frees `.env.*` templates and keeps `.env` protected and the secrets scan on) |
 | card numbers (Luhn-valid) and IBANs (mod-97-valid) in replies and the PR summary, minus the well-known test numbers | **no**; sends the job to approval instead of blocking it |
 | force-push or history rewrite | **no** |
 | Night Porter files in a commit | **no** |
@@ -306,17 +306,17 @@ Discord messages can't ping anyone.
 What each agent gets, as Night Porter configures it (`sandbox = true`, the default). Environment
 scrubbing, the empty `gh`/`glab` config, the git overrides and the B3 checks apply to all of them.
 
-| Control | Claude Code | Codex | Gemini CLI | OpenCode |
-|---|---|---|---|---|
-| OS sandbox for commands | yes (Seatbelt / bubblewrap), fails closed | yes (Seatbelt / Landlock) | yes (Seatbelt / bubblewrap); version-gated | **no** |
-| Command allow list | yes | **no** (sandbox only) | yes (admin policy) | yes |
-| Commands' network | off, or listed domains | off | off | **open** |
-| Commands' writes | worktree | worktree | worktree, temp folders | **anywhere** |
-| Commands' reads | worktree, git dir, toolchain folders; secrets inside them denied | **anywhere** | worktree, git dir, system and `PATH` folders | **anywhere** |
-| File tools outside the worktree | blocked | as commands | as commands | denied (`external_directory`) |
-| Repo agent config ignored | yes (`--setting-sources user`) | yes (`--ignore-user-config`) | refused if `.gemini/settings.json` or `.gemini/.env` | **no** (`--pure` skips plugins only) |
-| Your hooks / MCP / plugins | hooks off; MCP off; plugins load | config not loaded | hooks, extensions, MCP off | MCP off |
-| Prompt off the command line | yes | yes | yes | **no** |
+| Control | Claude Code | Codex | Gemini CLI | Antigravity CLI (`agy`) | OpenCode |
+|---|---|---|---|---|---|
+| OS sandbox for commands | yes (Seatbelt / bubblewrap), fails closed | yes (Seatbelt / Landlock) | yes (Seatbelt / bubblewrap); version-gated | `--sandbox` (experimental) | **no** |
+| Command allow list | yes | **no** (sandbox only) | yes (admin policy) | **no** (session `--settings` deny rules) | yes |
+| Commands' network | off, or listed domains | off | off | web/browser/MCP tools denied in `--settings` | **open** |
+| Commands' writes | worktree | worktree | worktree, temp folders | sandboxed (`--sandbox`); write tools denied in read-only steps | **anywhere** |
+| Commands' reads | worktree, git dir, toolchain folders; secrets inside them denied | **anywhere** | worktree, git dir, system and `PATH` folders | as `agy --sandbox` | **anywhere** |
+| File tools outside the worktree | blocked | as commands | as commands | as `agy --sandbox` | denied (`external_directory`) |
+| Repo agent config ignored | yes (`--setting-sources user`) | yes (`--ignore-user-config`) | refused if `.gemini/settings.json` or `.gemini/.env` | `--disable-slash-commands`; workspace/user plugins may still load | **no** (`--pure` skips plugins only) |
+| Your hooks / MCP / plugins | hooks off; MCP off; plugins load | config not loaded | hooks, extensions, MCP off | MCP/web tools denied via `--settings`; plugins may load | MCP off |
+| Prompt off the command line | yes | yes | yes | yes (`--input-format stream-json`) | **no** |
 
 Not supported, and why:
 
@@ -330,7 +330,6 @@ Not supported, and why:
 - **Amp** (`amp -x`): no OS sandbox; tools run without asking by default; the repo's
   `.amp/settings.json` overrides user settings, including `amp.permissions`, and
   `--settings-file` only replaces the user file.
-- **Antigravity** (Google's successor to Gemini CLI for consumer accounts): not evaluated.
 
 ## Out of scope
 
@@ -350,4 +349,5 @@ look like options.
 - [ ] Same check on Linux (bubblewrap)
 - [ ] Sandbox for OpenCode runs (macOS `sandbox-exec`, Linux bubblewrap)
 - [ ] Gemini CLI's tool sandbox and admin policy in a real headless run (macOS and Linux)
+- [ ] Antigravity CLI (`agy`) sandbox and session settings in a real end-to-end PR job run
 - [x] First independent review (2026-11-05): findings fixed, see git history

@@ -1,10 +1,37 @@
 ---
-description: "What's new in Night Porter 0.8, 0.7, 0.6, 0.5, 0.4 and 0.3: steering from the PR, ship a branch, earned promotions, Jira issues, release-aware triage, the merge level, levels per kind of job, sprint pickup, run now and burst, plan first, learning from your fixes, real PR reviews and backlog sweeps."
+description: "What's new in Night Porter 0.9, 0.8, 0.7, 0.6, 0.5, 0.4 and 0.3: Antigravity CLI (agy), safer defaults and faster daemon, warm worktrees, T3 Code, steering from the PR, ship a branch, earned promotions, Jira issues, the merge level, sprint pickup, plan first, learning from your fixes and backlog sweeps."
 ---
 
 # What's new
 
 The full list is in the [changelog](https://github.com/night-porter/nightporter/blob/main/CHANGELOG.md).
+
+## 0.9
+
+### Antigravity CLI, safer defaults and a faster daemon (0.9.0)
+
+**Antigravity CLI (`agy`, experimental).** Set `agent = "agy"` to run Google's Antigravity CLI in
+headless `stream-json` mode with `--disable-slash-commands`, `--sandbox`, and a session-only
+`--settings` file that denies web, browser, MCP and destructive commands (and write tools in
+read-only steps). You can also hand off any job to it with `handoff_agent = "agy"`. See
+[Antigravity CLI](/advanced#antigravity-cli-agy).
+
+**Tighter isolation and safer defaults.** `max_concurrent` now defaults to `1` per repo (was
+unlimited), paired with per-clone git locking, an RAII `ConfigGuard` that always restores
+`core.hooksPath` / `core.fsmonitor` / `protocol.ext.allow`, private `0700`/`0600` temp directories,
+and fail-closed `gitleaks` scanning (with a 60-second timeout, reading only your clone's
+`.gitleaks.toml`). `.agent/`, `.agents/` and `.antigravity/` are now protected paths too.
+
+**Host-qualified repo configs and live account reload.** Per-repo files now live at
+`repos/<forge>/<host>/<owner>/<repo>.toml`, so repos with the same `owner/repo` on different hosts
+no longer collide (existing files at `repos/<forge>/<owner>/<repo>.toml` still load automatically
+for default hosts). Adding, editing or removing `[[accounts]]` in `config.toml` now reloads live
+without restarting the daemon.
+
+**Faster, bounded daemon.** Forge accounts poll and sweep concurrently without holding a shared
+lock, cross-process locks keep `gc` / `amend` / `worktrees rm` from stepping on running jobs,
+GitLab MRs and issues with the same `#N` no longer collide, repo path matching is case-insensitive,
+and agent/CI logs are streamed with bounded memory.
 
 ## 0.8
 

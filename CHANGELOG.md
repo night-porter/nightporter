@@ -6,6 +6,31 @@ All notable changes to Night Porter. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-05
+
+### Added
+
+- Antigravity CLI (`agent = "agy"`, experimental): headless runs over stdin/stdout `stream-json` with `--disable-slash-commands`, `--sandbox`, and a session-only `--settings` file denying web, browser, MCP and destructive shell tools (and write tools in read-only steps). Also available as `handoff_agent = "agy"` (`agy -i`). Untrusted PR reviews still ask for run approval.
+- Live `[[accounts]]` reload: adding, editing or removing an account in `config.toml` updates the running daemon without a restart.
+
+### Changed
+
+- `max_concurrent` now defaults to `1` per repo (was unlimited) so concurrent jobs and deliveries never contend on the same clone's `.git` state.
+- Per-repo config files now live under `repos/<forge>/<host>/<owner>/<repo>.toml`, so repos with the same `owner/repo` on different hosts (for example `gitlab.com` and a self-hosted GitLab) no longer share one file. Existing files at the old `repos/<forge>/<owner>/<repo>.toml` path are still read automatically for each forge's default host.
+- Pre-push `gitleaks` scanning now fails closed on errors or a 60-second timeout instead of silently passing, and respects the clone's own `.gitleaks.toml` (never an untrusted branch's config).
+- Protected paths now also cover `.agent/`, `.agents/` and `.antigravity/`.
+- Forge clients run lock-free across accounts (`Arc<Forge>`), polling and sweeping accounts concurrently instead of serialising behind a shared mutex, and cross-process flock locks coordinate worktree access between the daemon and CLI commands (`gc`, `amend`, `worktrees rm`).
+
+### Fixed
+
+- Agent git config isolation now uses an RAII guard with symlink checks and per-clone locking, so `core.hooksPath`, `core.fsmonitor` and `protocol.ext.allow` are always restored even on panic or early error, and two jobs on the same clone can't overwrite each other's config backup.
+- Editor temp files and per-job `TMPDIR` are now created in private `0700` directories with `0600` files instead of `/tmp` or a predictable path.
+- GitLab merge requests and issues sharing the same `#N` number are now keyed distinctly across job dedup, pending debounce, loop guards, branch names and PR commands.
+- Repo path matching is now case-insensitive across subscriptions, watch sets, labels and lookups (fixing GitHub/GitLab mixed-case `Owner/Repo` mismatches).
+- Daemon boot-time crash recovery no longer underflows when system uptime is under an hour, and `amend` / `update_waiting` transitions are now atomic and safely recover worktree git state on failure.
+- Large agent logs, command outputs and CI logs are now streamed and tail-bounded instead of buffered unboundedly in memory; PII scanning (Luhn/IBAN) runs in linear time; SQLite `kv` scans use indexed range queries; and invalid glob patterns in `checks.protected` / `checks.hold` are rejected when config loads instead of silently ignored.
+- CI now uses `kache` for Rust build caching.
+
 ## [0.8.2] - 2026-11-26
 
 ### Fixed
