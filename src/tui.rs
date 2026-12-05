@@ -1396,7 +1396,7 @@ Keys (everywhere): ↑/↓ or j/k move, PgUp/PgDn page, Enter open, Tab/←/→ 
 Repos: Enter details   space subscribe/unsubscribe   l next level (observe → suggest → draft → auto)
        w  open the repo in the browser   L learn from your fixes: a job proposes better instructions
           for the repo (from your edits, amends and rejections) and waits for your approval
-       a  switch agent (Claude Code → OpenCode → Codex → Gemini CLI, experimental)   e edit the repo's file   R rescan
+       a  switch agent (Claude Code → OpenCode → Codex → Gemini CLI → Antigravity CLI)   e edit the repo's file   R rescan
        l  and a set the repo's own value; (now auto, from window) on a row: a window overrides it
 Settings: Enter change (switches on/off and choices, otherwise type a value)   d back to default
        e  edit config.toml in $EDITOR. Every change is checked first: an invalid value or file is

@@ -23,7 +23,7 @@ security boundary is, and which protections cannot be turned off.
 | Maintainers (role in `trust.roles`, or allow-listed user, team or bot) | for **requests** | comments and reviews on your PRs, `/nightporter` commands, labels |
 | Anyone else on the forge | **no** | comments, issues, MRs, fork code |
 | Pack authors | no (reviewed by you at install, pinned to a commit) | prompt files |
-| The agent (Claude Code / OpenCode / Codex / Gemini CLI) | **no**; treated as possibly confused or injected | runs in a worktree |
+| The agent (Claude Code / OpenCode / Codex / Gemini CLI / Antigravity CLI) | **no**; treated as possibly confused or injected | runs in a worktree |
 
 ## Boundaries and controls
 
@@ -145,7 +145,7 @@ ruleset bypass lists to non-admins, so a token user on such a list isn't detecte
   with your registry logins: package install scripts run as you, as they do when you install by
   hand. Like `env.setup`, it's skipped for read-only reviews and waits for run approval on
   someone else's code (B4).
-- The prompt reaches Claude Code, Codex and Gemini CLI on stdin, not as a command-line argument (visible in `ps`).
+- The prompt reaches Claude Code, Codex, Gemini CLI and Antigravity CLI on stdin, not as a command-line argument (visible in `ps`).
 - **Only Night Porter pushes and posts**, and only after the B3 checks. Merge, force-push and
   close are not implemented at all. A review job can approve or request changes only when the
   repo lists that outcome in `review_verdicts` (opt-in), never on your own PR, and always after
@@ -172,6 +172,7 @@ ruleset bypass lists to non-admins, so a token user on such a list isn't detecte
   `additional_permissions` (Gemini's way to widen the sandbox for one call). It runs with
   `--approval-mode default` (never YOLO), `--extensions none` and no MCP servers. Headless Gemini
   must trust the workspace, so a branch with `.gemini/settings.json` or `.gemini/.env` is refused. A system policy folder (`/etc/gemini-cli/policies`, `/Library/Application Support/GeminiCli/policies`) with any `.toml` in it is refused too: Gemini then drops our admin policy.
+- With Antigravity CLI (`agy`, experimental), Night Porter sends the prompt over stdin via `--input-format stream-json --output-format stream-json`, disables slash-command/skill expansion (`--disable-slash-commands`), enables `--sandbox` when `sandbox = true`, and passes a session-only `--settings` file denying web/browser/MCP/destructive commands (and write tools in read-only steps). Because `agy` can still load workspace/user plugins or MCP config that Night Porter cannot strictly block, it is marked experimental and untrusted PR reviews still require run approval (same as Codex and OpenCode).
 - Gaps: OpenCode has no sandbox and no read denies (and its prompt is still an argument). Codex's
   sandbox limits writes and network but not reads: its commands can read files in your home
   folder (credentials stay out of its environment, and with the network off it can't send them

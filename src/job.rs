@@ -16,8 +16,21 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Files that configure or instruct the agent itself.
-const AGENT_FILES: &[&str] =
-    &["CLAUDE.md", "AGENTS.md", ".claude/", ".opencode/", "opencode.json", ".codex/", ".gemini/", "GEMINI.md", ".mcp.json", ".cursorrules"];
+const AGENT_FILES: &[&str] = &[
+    "CLAUDE.md",
+    "AGENTS.md",
+    ".claude/",
+    ".opencode/",
+    "opencode.json",
+    ".codex/",
+    ".gemini/",
+    "GEMINI.md",
+    ".agent/",
+    ".agents/",
+    ".antigravity/",
+    ".mcp.json",
+    ".cursorrules",
+];
 
 const BUILD_FILES: &[&str] = &[
     "package.json",
@@ -1540,7 +1553,13 @@ mod tests {
         let mut j = db.job(id).unwrap().unwrap();
         (j.meta.untrusted_code, j.meta.verb) = (true, Some(Verb::Review));
         let mut s = crate::config::Config::parse("").unwrap().resolve(None).unwrap();
-        for (agent, ok) in [(AgentKind::Claude, true), (AgentKind::Gemini, true), (AgentKind::Codex, false), (AgentKind::OpenCode, false)] {
+        for (agent, ok) in [
+            (AgentKind::Claude, true),
+            (AgentKind::Gemini, true),
+            (AgentKind::Codex, false),
+            (AgentKind::OpenCode, false),
+            (AgentKind::Agy, false),
+        ] {
             s.agent = agent;
             assert_eq!(reads_only(&j, &s), ok, "{agent:?}");
         }

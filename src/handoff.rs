@@ -357,9 +357,11 @@ mod tests {
         assert_eq!(argv(HandoffAgent::Qwen), "qwen -i B");
         assert_eq!(argv(HandoffAgent::Kiro), "kiro-cli chat B");
         assert_eq!(argv(HandoffAgent::Gemini), "gemini -i B");
+        assert_eq!(argv(HandoffAgent::Agy), "agy -i B");
         assert_eq!(argv(HandoffAgent::OpenCode), "opencode --prompt B");
         // `job` follows the job's agent; anything else overrides it.
         assert_eq!(HandoffAgent::Job.or_job(AgentKind::Codex), HandoffAgent::Codex);
+        assert_eq!(HandoffAgent::Job.or_job(AgentKind::Agy), HandoffAgent::Agy);
         assert_eq!(HandoffAgent::Pi.or_job(AgentKind::Codex), HandoffAgent::Pi);
         // Every config name parses, and the brief is always the last argument.
         for n in HandoffAgent::NAMES {
