@@ -207,17 +207,29 @@ pub fn agent_env(job_dir: &Path) -> Vec<(String, String)> {
                 ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "KEY", "AUTH", "COOKIE", "SESSION", "DSN", "DATABASE_URL"]
                     .iter()
                     .any(|p| u.contains(p));
-            !(forge || secretish)
+            let tmp_var = matches!(u.as_str(), "TMPDIR" | "TEMP" | "TMP");
+            !(forge || secretish || tmp_var)
         })
         .collect();
     let empty = job_dir.join("empty-config");
     let _ = std::fs::create_dir_all(&empty);
     let e = empty.to_string_lossy().to_string();
+    let tmp = job_dir.join("tmp");
+    let _ = std::fs::create_dir_all(&tmp);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
+    }
+    let tmp_s = tmp.to_string_lossy().to_string();
     let git_cfg = job_dir.join("git").join("config").to_string_lossy().to_string();
     env.extend(
         [
             ("GH_CONFIG_DIR", e.as_str()),
             ("GLAB_CONFIG_DIR", e.as_str()),
+            ("TMPDIR", tmp_s.as_str()),
+            ("TEMP", tmp_s.as_str()),
+            ("TMP", tmp_s.as_str()),
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_ASKPASS", "/usr/bin/false"),
             ("SSH_ASKPASS", "/usr/bin/false"),
@@ -564,7 +576,7 @@ pub fn kill_agents(job_dir: &Path) -> usize {
     let subdirs = std::fs::read_dir(job_dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
     std::iter::once(job_dir.to_path_buf())
         .chain(subdirs)
-        .filter_map(|d| std::fs::read_to_string(d.join(PID_FILE)).ok()?.trim().parse::<u32>().ok())
+        .filter_map(|d| std::fs::read_to_string(d.join(PID_FILE)).ok()?.trim().parse::<u32>().ok().filter(|&p| p > 1))
         .inspect(|pid| kill_group(Some(*pid)))
         .count()
 }
@@ -572,8 +584,8 @@ pub fn kill_agents(job_dir: &Path) -> usize {
 /// Kill whatever is left in the agent's process group.
 fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = pid.and_then(|p| libc::pid_t::try_from(p).ok()) {
-        // SAFETY: plain syscall; the group was created for this child by `process_group(0)`.
+    if let Some(pid) = pid.filter(|&p| p > 1).and_then(|p| libc::pid_t::try_from(p).ok()) {
+        // SAFETY: plain syscall; `pid > 1` guarantees we never signal pgid 0 (ourselves) or -1 (all user procs).
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
     #[cfg(not(unix))]
@@ -657,6 +669,22 @@ mod tests {
         assert_eq!(kill_agents(d.path()), 1);
         assert!(!child.wait().unwrap().success());
         assert_eq!(kill_agents(&d.path().join("missing")), 0);
+        // Never signal pgid 0 (daemon group) or -1 (all user processes).
+        std::fs::write(d.path().join(PID_FILE), "0").unwrap();
+        std::fs::write(gate.join(PID_FILE), "1").unwrap();
+        assert_eq!(kill_agents(d.path()), 0);
+    }
+
+    #[test]
+    fn agent_env_isolates_tmpdir_inside_job_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let env = agent_env(d.path());
+        let expected = d.path().join("tmp").to_string_lossy().to_string();
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            let vals: Vec<&str> = env.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect();
+            assert_eq!(vals, vec![expected.as_str()], "{key}");
+        }
+        assert!(d.path().join("tmp").is_dir());
     }
 
     #[test]

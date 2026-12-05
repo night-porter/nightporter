@@ -311,16 +311,15 @@ pub fn run_editor(path: &Path) -> Result<bool> {
 
 /// Edit `path` in `$VISUAL` / `$EDITOR` (else `vi`), on a copy. The copy replaces the file only
 /// if it validates; otherwise you can fix it or throw it away. Runs outside the TUI.
-pub fn edit_in_editor(path: &Path) -> Result<String> {
+pub fn edit_in_editor(paths: &Paths, path: &Path) -> Result<String> {
     let read = || match std::fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         r => r.with_context(|| format!("read {}", path.display())),
     };
     let orig = read()?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
-    // Outside the config folder, so the daemon never sees a half-edited file.
-    let tmp = std::env::temp_dir().join(format!("nightporter-{}-{name}", std::process::id()));
-    std::fs::write(&tmp, &orig)?;
+    // Private temp dir outside config_dir, so neither the daemon nor other users see a half-edited file.
+    let tmp = paths.create_private_temp("edit", &format!("-{name}"), &orig)?;
     let result = loop {
         let ok = run_editor(&tmp)?;
         let text = std::fs::read_to_string(&tmp)?;
@@ -619,10 +618,10 @@ mod tests {
         std::fs::write(p.config_file(), "version = 1\n").unwrap();
         // SAFETY: test-only env; the editor tests don't run concurrently with other EDITOR readers.
         unsafe { std::env::set_var("VISUAL", "printf 'scan_depth = 4\\n' >>") };
-        assert!(edit_in_editor(&p.config_file()).unwrap().contains("valid"));
+        assert!(edit_in_editor(&p, &p.config_file()).unwrap().contains("valid"));
         assert!(std::fs::read_to_string(p.config_file()).unwrap().contains("scan_depth = 4"));
         unsafe { std::env::set_var("VISUAL", "true") };
-        assert_eq!(edit_in_editor(&p.config_file()).unwrap(), "no changes saved");
+        assert_eq!(edit_in_editor(&p, &p.config_file()).unwrap(), "no changes saved");
         unsafe { std::env::remove_var("VISUAL") };
     }
 }

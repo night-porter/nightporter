@@ -303,15 +303,14 @@ pub fn set_replies(paths: &Paths, db: &Db, id: i64, text: &str) -> Result<String
     j.replies = kept;
     let texts: Vec<&str> = j.replies.iter().map(|r| r.body.as_str()).chain([j.summary.as_str()]).collect();
     crate::checks::recheck_replies(&mut j.checks, &texts);
-    db.update_job(&j)?;
+    db.update_waiting(&j)?;
     let checks = if crate::checks::all_ok(&j.checks) { "checks pass" } else { "checks need you" };
     Ok(format!("job {id}: {changed} repl{} edited, {dropped} dropped; {checks}", if changed == 1 { "y" } else { "ies" }))
 }
 
 /// Open the replies in `$VISUAL`/`$EDITOR` and save them (TUI `e`, `nightporter edit`).
 pub fn edit_replies(paths: &Paths, db: &Db, id: i64) -> Result<String> {
-    let tmp = std::env::temp_dir().join(format!("nightporter-job-{id}-{}.md", std::process::id()));
-    std::fs::write(&tmp, replies_file(db, id)?)?;
+    let tmp = paths.create_private_temp(&format!("job-{id}"), ".md", &replies_file(db, id)?)?;
     let res = match crate::settings::run_editor(&tmp) {
         Ok(true) => std::fs::read_to_string(&tmp).map_err(Into::into).and_then(|t| set_replies(paths, db, id, &t)),
         Ok(false) => Ok("editor quit with an error; nothing saved".into()),

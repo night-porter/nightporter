@@ -684,11 +684,32 @@ impl Db {
     }
 
     /// Save a job only if it is still exactly in `j.status` (an edit made while it waited must not
-    /// land on a job that moved on meanwhile).
+    /// land on a job that moved on meanwhile). Atomic at the SQL layer.
     pub fn update_waiting(&self, j: &Job) -> Result<()> {
-        let now = self.job(j.id)?.with_context(|| format!("no job {}", j.id))?;
-        anyhow::ensure!(now.status == j.status && now.meta.planning == j.meta.planning, "job {} changed meanwhile; nothing saved", j.id);
-        self.update_job(j)
+        let n = self.0.execute(
+            "UPDATE jobs SET level=?3, branch=?4, head_before=?5, head_after=?6, summary=?7, diff=?8,
+             replies=?9, checks=?10, error=?11, worktree=?12, updated_at=?13, meta=?14
+             WHERE id=?1 AND status=?2 AND COALESCE(json_extract(meta, '$.planning'), 0)=?15",
+            params![
+                j.id,
+                j.status.as_str(),
+                j.level,
+                j.branch,
+                j.head_before,
+                j.head_after,
+                j.summary,
+                j.diff,
+                serde_json::to_string(&j.replies)?,
+                serde_json::to_string(&j.checks)?,
+                j.error,
+                j.worktree,
+                now(),
+                serde_json::to_string(&j.meta)?,
+                i32::from(j.meta.planning),
+            ],
+        )?;
+        anyhow::ensure!(n == 1, "job {} changed meanwhile; nothing saved", j.id);
+        Ok(())
     }
 
     /// Any job on this PR that isn't finished (one job per PR at a time).
@@ -798,19 +819,27 @@ impl Db {
     }
 
     /// On daemon start: anything left `running` died with the previous daemon.
-    /// Jobs left `running` died with the previous daemon: fail them and re-queue their events.
+    /// Amending jobs go back to `awaiting_approval` (preserving their earlier work); other
+    /// `running` jobs are failed and their events re-queued.
     /// (`approved` jobs are simply delivered again; delivery is idempotent.)
     pub fn recover(&self) -> Result<usize> {
+        let ts = now();
+        let amended = self.0.execute(
+            "UPDATE jobs SET status='awaiting_approval', meta=json_set(meta, '$.amend', json('false')), updated_at=?1
+             WHERE status='running' AND COALESCE(json_extract(meta, '$.amend'), 0)=1",
+            [ts],
+        )?;
         let ids: Vec<i64> =
             self.0.prepare("SELECT id FROM jobs WHERE status='running'")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         for id in ids {
             self.requeue_events(id)?;
         }
-        Ok(self.0.execute(
+        let failed = self.0.execute(
             "UPDATE jobs SET status='failed', error='daemon restarted while job was running; re-queued', updated_at=?1
              WHERE status='running'",
-            [now()],
-        )?)
+            [ts],
+        )?;
+        Ok(amended + failed)
     }
 
     pub fn prune(&self, retention_days: u32) -> Result<()> {
@@ -1014,5 +1043,35 @@ pub(crate) mod tests {
         db2.set_status(j, JobStatus::Running).unwrap();
         db2.recover().unwrap();
         assert_eq!(db2.events_with(Disposition::Pending).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recover_returns_amending_jobs_to_awaiting_approval() {
+        let mut db = Db::memory().unwrap();
+        let r = RepoId::new(ForgeKind::GitHub, "github.com", "o/r");
+        db.add_event(&ev("e1", 5), Disposition::Pending, "").unwrap();
+        let id = db.create_job(&r, Target::Pr, 5, "my_prs", "draft", &["e1".into()]).unwrap();
+        let mut j = db.job(id).unwrap().unwrap();
+        j.status = JobStatus::Running;
+        j.meta.amend = true;
+        db.seed_job(&j).unwrap();
+        assert_eq!(db.recover().unwrap(), 1);
+        let after = db.job(id).unwrap().unwrap();
+        assert_eq!(after.status, JobStatus::AwaitingApproval);
+        assert!(!after.meta.amend);
+        assert!(db.events_with(Disposition::Pending).unwrap().is_empty(), "amend recovery must not requeue events");
+    }
+
+    #[test]
+    fn update_waiting_checks_status_and_planning_atomically() {
+        let mut db = Db::memory().unwrap();
+        let r = RepoId::new(ForgeKind::GitHub, "github.com", "o/r");
+        let id = db.create_job(&r, Target::Pr, 6, "my_prs", "draft", &[]).unwrap();
+        db.set_status(id, JobStatus::AwaitingApproval).unwrap();
+        let mut stale = db.job(id).unwrap().unwrap();
+        stale.summary = "edited".into();
+        db.set_status(id, JobStatus::Approved).unwrap();
+        assert!(db.update_waiting(&stale).is_err());
+        assert_eq!(db.job(id).unwrap().unwrap().summary, "");
     }
 }

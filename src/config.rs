@@ -965,6 +965,7 @@ impl Config {
             j.validate()?;
         }
         crate::schedule::validate(&s.schedule)?;
+        crate::checks::validate_globs(&s.checks)?;
         if let Some(k) = s.plan_first.iter().find(|k| matches!(k, JobKind::Plan | JobKind::Learn)) {
             bail!("plan_first: {:?} is a step, not a kind of job", crate::state::enum_str(k));
         }
