@@ -129,7 +129,7 @@ struct Work {
     issue: Option<IssueInfo>,
     step: &'static str,
     /// Cross-process exclusive lock on the worktree while this job owns it.
-    _wt_lock: Option<std::fs::File>,
+    _wt_lock: Option<crate::worktrees::WtLock>,
 }
 
 pub async fn run(ctx: &Ctx, id: i64) -> Result<()> {
