@@ -13,7 +13,10 @@ All notable changes to Night Porter. The format follows
 
 ### Fixed
 
+- Jobs no longer fail when their forge can't be reached (a laptop that just woke up, a VPN that's off). They stay queued or approved, and start once it answers again.
 - A job could fail with "worktree is busy in another process" right after the previous one on the same PR, when nothing was using the worktree.
+- `nightporter status` says why a job failed.
+- `nightporter skill show` covers `ship`, `run`, `cancel`, `amend`, `burst`, `learn`, `stats` and the `stop`, `resume` and `do` PR comments, and describes the `merge` level correctly.
 
 ## [0.9.0] - 2026-12-05
 

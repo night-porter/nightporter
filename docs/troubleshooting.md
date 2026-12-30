@@ -40,6 +40,8 @@ Work through these in order:
 - **Is it paused?** `nightporter resume`.
 - **Did it hit a limit?** The log says `daily job cap reached` or `only N GB free`. Raise
   `daily_job_cap`, free some disk, or lower `min_free_gb`.
+- **Is the forge reachable?** While it doesn't answer (offline, VPN off), its jobs wait and the log
+  says `doesn't answer; its jobs wait`. They start by themselves once it's back.
 - **Is it still in the quiet period?** New activity resets the `debounce` timer.
 - **Did the notification never arrive?** GitHub and Forgejo sometimes deliver one late. Each open-PR
   sweep (`sweep_interval`) re-reads reviews and comments on your open PRs since the last sweep, so

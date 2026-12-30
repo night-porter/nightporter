@@ -902,7 +902,7 @@ fn status(paths: &Paths, out: &mut dyn Write) -> Result<()> {
             j.status.label(),
             state::local_time(j.updated_at, "%m-%d %H:%M"),
             j.place(),
-            printable(j.summary.lines().next().unwrap_or_default())
+            printable(if j.status == JobStatus::Failed { &j.error } else { &j.summary }.lines().next().unwrap_or_default())
         )?;
     }
     let inbox = db.events_with(Disposition::Inbox)?;

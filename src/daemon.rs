@@ -25,6 +25,8 @@ pub struct Ctx {
     clone_locks: Mutex<HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// Last time a recurring warning was logged, so the 5s loop doesn't spam.
     warned: Mutex<HashMap<String, i64>>,
+    /// Forges that didn't answer, and when to try them again; their jobs wait meanwhile.
+    offline: Mutex<HashMap<(ForgeKind, String), Instant>>,
 }
 
 impl Ctx {
@@ -163,6 +165,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         running: Mutex::new(HashMap::new()),
         clone_locks: Mutex::new(HashMap::new()),
         warned: Mutex::new(HashMap::new()),
+        offline: Mutex::new(HashMap::new()),
     });
 
     // Reload config when files change.
@@ -760,6 +763,9 @@ fn check_loop_guards(
     Ok(true)
 }
 
+/// How long jobs wait before a forge that didn't answer is tried again.
+const OFFLINE_RETRY: Duration = Duration::from_secs(60);
+
 /// Start queued and approved jobs within concurrency limits.
 fn start_jobs(ctx: &Arc<Ctx>) -> Result<()> {
     let cfg = ctx.cfg();
@@ -775,6 +781,10 @@ fn start_jobs(ctx: &Arc<Ctx>) -> Result<()> {
             break;
         }
         if ctx.running.lock().unwrap().contains_key(&j.id) {
+            continue;
+        }
+        let key = (j.repo.forge, j.repo.host.clone());
+        if ctx.offline.lock().unwrap().get(&key).is_some_and(|t| Instant::now() < *t) {
             continue;
         }
         let s = match cfg.settings_for(&ctx.paths, &j.repo) {
@@ -800,6 +810,16 @@ fn start_jobs(ctx: &Arc<Ctx>) -> Result<()> {
         let c = ctx.clone();
         tokio::spawn(async move {
             let id = j.id;
+            // Offline (say, a laptop that just woke up): the job stays queued or approved as it is,
+            // instead of failing and losing its work.
+            if let Some(forge) = c.forge_by_key(&key)
+                && let Some(e) = forge.unreachable().await
+            {
+                c.warn_every(&format!("offline:{}", key.1), 3600, &format!("{} doesn't answer; its jobs wait: {e:#}", key.1));
+                c.offline.lock().unwrap().insert(key, Instant::now() + OFFLINE_RETRY);
+                c.running.lock().unwrap().remove(&id);
+                return;
+            }
             let res = if j.status == JobStatus::Approved { job::deliver(&c, id).await } else { job::run(&c, id).await };
             if let Err(e) = res {
                 tracing::error!("job {id}: {e:#}");
@@ -829,6 +849,7 @@ pub async fn offline_ctx(paths: &Paths, cfg: Config) -> Result<Ctx> {
         running: Mutex::new(HashMap::new()),
         clone_locks: Mutex::new(HashMap::new()),
         warned: Mutex::new(HashMap::new()),
+        offline: Mutex::new(HashMap::new()),
     })
 }
 
@@ -843,6 +864,7 @@ pub fn test_ctx(paths: Paths, cfg: Config, clones: CloneMap) -> Ctx {
         running: Mutex::new(HashMap::new()),
         clone_locks: Mutex::new(HashMap::new()),
         warned: Mutex::new(HashMap::new()),
+        offline: Mutex::new(HashMap::new()),
     }
 }
 
@@ -1152,6 +1174,37 @@ mod tests {
             !ctx.running.lock().unwrap().contains_key(&approved_id),
             "approved delivery must not overlap an active job on the same clone"
         );
+    }
+
+    #[tokio::test]
+    async fn jobs_wait_while_their_forge_is_unreachable() {
+        use crate::forge::github::GitHub;
+        use crate::http::Api;
+        let (_d, ctx, repo) = setup("subscribed = true");
+        let ctx = Arc::new(ctx);
+        // A port nothing listens on any more.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let api = Api::new(&format!("http://127.0.0.1:{port}"), "t".to_string().into(), false).unwrap();
+        ctx.set_forge((ForgeKind::GitHub, "github.com".into()), Arc::new(Forge::GitHub(GitHub::new("github.com", api))));
+        let queued = ctx.db(|d| d.create_job(&repo, Target::Pr, 1, "my_prs", "draft", &[])).unwrap();
+        let approved = ctx.db(|d| d.create_job(&repo, Target::Pr, 2, "my_prs", "draft", &[])).unwrap();
+        ctx.db(|d| d.set_status(approved, JobStatus::Approved)).unwrap();
+        let idle = async || {
+            while !ctx.running.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        for _ in 0..2 {
+            start_jobs(&ctx).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), idle()).await.unwrap();
+            ctx.offline.lock().unwrap().remove(&(ForgeKind::GitHub, "github.com".to_string())).expect("marked offline");
+        }
+        let status = |id| ctx.db(|d| d.job(id)).unwrap().unwrap().status;
+        assert_eq!((status(queued), status(approved)), (JobStatus::Queued, JobStatus::Approved));
+        // Not tried again until the wait is over.
+        ctx.offline.lock().unwrap().insert((ForgeKind::GitHub, "github.com".into()), Instant::now() + OFFLINE_RETRY);
+        start_jobs(&ctx).unwrap();
+        assert!(ctx.running.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
