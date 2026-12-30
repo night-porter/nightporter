@@ -169,6 +169,12 @@ pub fn status(e: &anyhow::Error) -> Option<u16> {
     e.downcast_ref::<HttpError>().map(|h| h.status)
 }
 
+/// No answer from the server at all (offline, DNS, timeout, reset), rather than an answer we
+/// didn't like.
+pub fn unreachable(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout() || r.is_request())
+}
+
 async fn check(resp: reqwest::Response, path: &str) -> Result<reqwest::Response> {
     let s = resp.status();
     if s.is_success() {

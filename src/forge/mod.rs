@@ -623,6 +623,13 @@ impl Forge {
         each!(self, g => &g.me)
     }
 
+    /// The error, if the forge doesn't answer at all. Any answer counts as reachable, also an
+    /// error status: the job itself reports those better.
+    pub async fn unreachable(&self) -> Option<anyhow::Error> {
+        let r = each!(self, g => g.api.get::<serde_json::Value>("/user").await);
+        r.err().filter(crate::http::unreachable)
+    }
+
     /// The token's scopes, when the forge says: GitHub classic and OAuth tokens
     /// (`X-OAuth-Scopes`), GitLab personal access tokens. `None`: this token doesn't list them
     /// (GitHub fine-grained, GitLab OAuth, Forgejo/Gitea), or the request failed.
