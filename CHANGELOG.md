@@ -6,6 +6,8 @@ All notable changes to Night Porter. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-30
+
 ### Security
 
 - Updated `serde_json` to 1.0.157: parsing untrusted JSON could overflow the stack (RUSTSEC-2026-0650), plus RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
@@ -412,7 +414,9 @@ First release.
   and marketplaces.
 - Handoff to herdr or Rex, a herdr plugin, `events` and `wait` for scripts, and an agent skill.
 
-[Unreleased]: https://github.com/night-porter/nightporter/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/night-porter/nightporter/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/night-porter/nightporter/compare/v0.9.0...v0.9.1
+[0.9.0]: https://github.com/night-porter/nightporter/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/night-porter/nightporter/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/night-porter/nightporter/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/night-porter/nightporter/compare/v0.7.0...v0.8.0
