@@ -9,6 +9,7 @@ All notable changes to Night Porter. The format follows
 ### Security
 
 - Updated `serde_json` to 1.0.157: parsing untrusted JSON could overflow the stack (RUSTSEC-2026-0650), plus RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
+- Updated `zbus` and `zvariant` (Linux notifications and keychain): a D-Bus message could cut the daemon off from D-Bus or use up its memory (RUSTSEC-2026-0724, RUSTSEC-2026-0740, RUSTSEC-2026-0741).
 
 ## [0.9.0] - 2026-12-05
 
