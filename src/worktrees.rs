@@ -83,16 +83,26 @@ pub fn lock_path(wt: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// A held worktree lock. Unlocks explicitly on drop: closing the file isn't enough while a child
+/// process forked at the wrong moment still has a copy of it.
+pub struct WtLock(std::fs::File);
+
+impl Drop for WtLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Try to take a cross-process exclusive lock on a worktree. Returns `Ok(None)` if another job or
 /// process holds it right now.
-pub fn try_lock(wt: &Path) -> Result<Option<std::fs::File>> {
+pub fn try_lock(wt: &Path) -> Result<Option<WtLock>> {
     let path = lock_path(wt);
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
     match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => Ok(Some(WtLock(f))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
@@ -249,6 +259,11 @@ mod tests {
         let err = restore(&db, id, None).await.unwrap_err().to_string();
         assert!(err.contains("using its worktree"), "{err}");
         drop(lock);
-        assert!(try_lock(&wt).unwrap().is_some(), "lock released on drop");
+        let lock = try_lock(&wt).unwrap().expect("lock released on drop");
+        // What a forked child would hold.
+        let copy = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(try_lock(&wt).unwrap().is_some(), "released even while a copy is open");
+        drop(copy);
     }
 }

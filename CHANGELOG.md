@@ -11,6 +11,10 @@ All notable changes to Night Porter. The format follows
 - Updated `serde_json` to 1.0.157: parsing untrusted JSON could overflow the stack (RUSTSEC-2026-0650), plus RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
 - Updated `zbus` and `zvariant` (Linux notifications and keychain): a D-Bus message could cut the daemon off from D-Bus or use up its memory (RUSTSEC-2026-0724, RUSTSEC-2026-0740, RUSTSEC-2026-0741).
 
+### Fixed
+
+- A job could fail with "worktree is busy in another process" right after the previous one on the same PR, when nothing was using the worktree.
+
 ## [0.9.0] - 2026-12-05
 
 ### Added
