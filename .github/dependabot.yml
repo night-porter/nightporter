@@ -1,38 +1,36 @@
-# Keeps SHA-pinned actions and crates current. Dependabot updates the pin and the
-# `# vX.Y.Z` comment together. A release must be out for a few days (cooldown) before it is
+# Keeps SHA-pinned actions, crates and the docs' packages current. Dependabot updates an action's
+# pin and its `# vX.Y.Z` comment together. A release must be out for a day (cooldown) before it is
 # proposed; security updates skip the wait. Patch and minor updates merge once CI passes (ci.yml).
+# Majors get their own PR, so one waiting for review doesn't hold up the group.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
     groups:
       actions:
         patterns: ["*"]
+        update-types: [minor, patch]
     cooldown:
-      default-days: 7
+      default-days: 1
   - package-ecosystem: npm
     directory: /docs
     schedule:
-      interval: weekly
+      interval: daily
     groups:
       docs:
         patterns: ["*"]
+        update-types: [minor, patch]
     cooldown:
-      default-days: 7
-      semver-major-days: 30
-      semver-minor-days: 7
-      semver-patch-days: 3
+      default-days: 1
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
     groups:
       cargo:
         patterns: ["*"]
+        update-types: [minor, patch]
     cooldown:
-      default-days: 7
-      semver-major-days: 30
-      semver-minor-days: 7
-      semver-patch-days: 3
+      default-days: 1
