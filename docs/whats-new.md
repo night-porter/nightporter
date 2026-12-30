@@ -8,6 +8,18 @@ The full list is in the [changelog](https://github.com/night-porter/nightporter/
 
 ## 0.9
 
+### Security updates and calmer retries (0.9.1)
+
+**Security updates.** The JSON and D-Bus libraries Night Porter uses had published vulnerabilities.
+Update if you run 0.9.0 or older; the [changelog](https://github.com/night-porter/nightporter/blob/main/CHANGELOG.md)
+lists the advisories.
+
+**Jobs wait for the network.** When a forge can't be reached (a laptop that just woke up, a VPN
+that's off), jobs stay queued or approved and start once it answers again, instead of failing.
+
+**Fewer false failures.** A job no longer fails with "worktree is busy in another process" right
+after the previous one on the same PR, and `nightporter status` now says why a job failed.
+
 ### Antigravity CLI, safer defaults and a faster daemon (0.9.0)
 
 **Antigravity CLI (`agy`, experimental).** Set `agent = "agy"` to run Google's Antigravity CLI in
