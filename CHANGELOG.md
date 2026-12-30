@@ -6,6 +6,10 @@ All notable changes to Night Porter. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Updated `serde_json` to 1.0.157: parsing untrusted JSON could overflow the stack (RUSTSEC-2026-0650), plus RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
+
 ## [0.9.0] - 2026-12-05
 
 ### Added
